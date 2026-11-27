@@ -44,7 +44,7 @@ SEARCH_TOLERANCE_MS = 5_000   # LRCLIB search: record length vs the song
 WORD_SYNC_TOLERANCE_MS = 2_000  # a word-synced copy wins only when its length is this close
 LENGTH_TOLERANCE_MS = 3_000   # a YouTube video vs the song, without alignment
 LANGUAGES = ('en', 'hi', 'ur')
-CAPTION_RULES = 3             # bump when caption parsing changes: older cached captions are fetched again
+CAPTION_RULES = 4             # bump when caption parsing changes: older cached captions are fetched again
 HIT_TTL = 30 * 86400
 MISS_TTL = 86400
 UPGRADE_TTL = 15 * 60          # plain result cached while the background upgrade runs
@@ -262,6 +262,8 @@ class Lyrics:
         if duration:
             params['duration'] = str(duration / 1000)
         exact = self._record(self._lrclib_fetch('get', params), duration)
+        if self._distrusted(exact):
+            exact = None
         if exact and exact['sync'] == 'word':
             return exact
         # A line-timed exact match still searches: another copy may have word timings.
@@ -276,7 +278,7 @@ class Lyrics:
         candidates = []
         for data in found if isinstance(found, list) else []:
             record = self._record(data, duration)
-            if not record:
+            if not record or self._distrusted(record):
                 continue
             length = record['track']['duration_ms']
             want, got = _norm(title), _norm(data.get('trackName'))
@@ -300,6 +302,12 @@ class Lyrics:
         if exact and (best[0] or (exact['sync'] != 'none' and best[1])):
             return exact  # the search found nothing better than the exact match
         return best[3]
+
+    def _distrusted(self, record):
+        """An LRCLIB record holding the machine captions JUKES once uploaded (see lyrics_store)."""
+        check = getattr(self.contributions, 'distrusted', None)
+        return bool(check and record and record.get('source') == 'lrclib'
+                    and check(record.get('lrclib_id'), record.get('plain_lyrics')))
 
     @staticmethod
     def _record(data, duration=None):
@@ -409,7 +417,9 @@ class Lyrics:
             actual = info.get('duration')
             if duration and (not isinstance(actual, (int, float)) or abs(actual * 1000 - duration) > LENGTH_TOLERANCE_MS):
                 return None
-            found = self._tracks(downloader, info, ('subtitles', 'automatic_captions'))
+            # Hand-made tracks only. Speech recognition on a song is fragments ("the", "person.",
+            # "Rockar." for Hold Out, P_PX7zL2eTk); no lyrics is better than those.
+            found = self._tracks(downloader, info, ('subtitles',))
         if not found:
             return None
         lines, lang, kind = found
@@ -581,7 +591,8 @@ class Lyrics:
                 log.warning('Lyrics source failed')
                 continue
             if result and self.contributions and (result.get('source') == 'youtube_music' or (
-                    result.get('source') == 'youtube_captions' and result['sync'] != 'none')):
+                    result.get('source') == 'youtube_captions' and result.get('caption_kind') == 'subtitles'
+                    and result['sync'] != 'none')):
                 try:
                     self.contributions.offer(video_id, result, self.track_metadata(video_id, rows))
                 except Exception:
@@ -597,7 +608,7 @@ class Lyrics:
         key = self.cache_key(title, artist, album, duration, video_id)
         if self.store and (hit := self.store.get(key)) is not self.store.MISS and not (
                 hit and hit.get('source') in ('youtube_captions', 'youtube_subtitles')
-                and hit.get('caption_rules') != CAPTION_RULES):
+                and hit.get('caption_rules') != CAPTION_RULES) and not self._distrusted(hit):
             if hit is None:
                 return None
             return hit

@@ -10,7 +10,7 @@ The first trustworthy timed result is returned:
 
 1. **LRCLIB.** An exact lookup is tried first, then a search. A search result is accepted when its title starts with the requested title (or the reverse), for example "Rangeen | Coke Studio Nu.WAV", and its length is within 5 s.
 2. **YouTube Music timed lyrics** for the same video. These are timed to the song itself.
-3. **Captions on the same video**, accepted only when its length is within 3 s.
+3. **Hand-made captions on the same video**, accepted only when its length is within 3 s. YouTube's automatic (speech-recognition) captions are never used: on songs they come out as fragments. Hold Out (`P_PX7zL2eTk`) came out as "Give me / the / Yeah. / person. / Rockar.".
 4. **Plain text**, from LRCLIB and then YouTube Music.
 
 When the result is plain text, or there is no result, the response is returned at once. A background job then looks for **hand-made subtitles on another upload of the same recording**, such as an official video. It proves that the upload contains the same recording by audio alignment and shifts the subtitles onto the song. The result is cached, so the next request gets it.
@@ -26,6 +26,7 @@ When the result is plain text, or there is no result, the response is returned a
 | Bilingual subtitles (a lyric line plus a translation line) keep only the lyric line. | Coke Studio's official Rangeen video |
 | Another upload is used only if audio alignment finds one constant offset: at least 6 of 8 song excerpts within 0.1 s, searched only where the whole song fits inside the video. | The repeated Rangeen chorus matched its other repeats until the search range was limited. |
 | A video of a different length is never used without that alignment. | Blinding Lights: 263 s video vs 202 s song |
+| LRCLIB records JUKES published from automatic captions are ignored while their text is unchanged (`jukes_lyrics_distrust`). | Hold Out, LRCLIB 40282478, and 648 others published between 2026-11-16 and 2026-11-27 |
 
 Rejected timing is reported as `timing_rejected` (`whole_seconds`, `past_end` or `out_of_order`), and that result is returned as text only.
 
@@ -59,10 +60,16 @@ Results are cached in the server database: hits for 30 days, misses for 1 day, a
 
 ## Contributions to LRCLIB
 
-Aligned official-subtitle results and YouTube Music lyrics (including Musixmatch or LyricFind results) are queued in `jukes_lyrics_contrib`, keyed by YouTube Music's own title, artists, album and length. Source attribution is retained in the queue. Both timed and plain lyrics are eligible. The publisher runs only with `JUKES_LYRICS_CONTRIBUTE=1`, at most one item every `JUKES_LYRICS_CONTRIBUTE_SECONDS` (default 600). Before publishing, it checks LRCLIB again:
+Aligned official-subtitle results, hand-made captions and YouTube Music lyrics (including Musixmatch or LyricFind results) are queued in `jukes_lyrics_contrib`, keyed by YouTube Music's own title, artists, album and length. Source attribution is retained in the queue. Both timed and plain lyrics are eligible. The publisher runs only with `JUKES_LYRICS_CONTRIBUTE=1`, at most one item every `JUKES_LYRICS_CONTRIBUTE_SECONDS` (default 600). Before publishing, it checks LRCLIB again:
 
 - If LRCLIB already has trustworthy timing under that signature, the item is skipped.
 - A plain-only candidate is also skipped if LRCLIB already has a record; otherwise it is published as plain lyrics without invented timing.
 - If LRCLIB has no record, or only untrustworthy timing, the lyrics are published. Publishing to an existing signature replaces that record's lyrics.
 
 The proof-of-work challenge runs in a child process. An item is marked `failed` after 3 failed attempts.
+
+Automatic captions are never queued, and the publisher refuses any queued item that is not hand-made. When real lyrics are later found for a song whose machine captions we published, its queue item goes back to `pending` (`detail: replaces_asr`), and the publisher replaces our record, which it treats as missing.
+
+After deploying, list the earlier uploads once (about one LRCLIB request a second):
+
+    docker exec ytmusic python -m jukes.lyrics_store distrust-captions

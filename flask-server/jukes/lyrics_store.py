@@ -2,12 +2,15 @@
 
 Contributions include audio-aligned subtitles, YouTube Music lyrics and timed captions. A song
 is published only when LRCLIB has no equivalent or better record for its signature: publishing
-to an existing signature replaces that record's lyrics. Captions (often machine-made) only go
-where LRCLIB has nothing or its timing fails the checks.
+to an existing signature replaces that record's lyrics. Hand-made captions only go where LRCLIB
+has nothing or its timing fails the checks. Machine (ASR) captions are never queued: on songs they
+are fragments ("the", "person."). 649 of them were published before that rule; those records are
+listed in jukes_lyrics_distrust and ignored while their text is still what we uploaded.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import subprocess
@@ -19,6 +22,16 @@ import urllib.request
 
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
+
+
+def _handmade(payload):
+    """Captions are publishable only when an uploader typed them."""
+    return payload.get('source') != 'youtube_captions' or payload.get('caption_kind') == 'subtitles'
+
+
+def _text_hash(text):
+    lines = (line.strip() for line in (text or '').splitlines())
+    return hashlib.sha256('\n'.join(line for line in lines if line).encode()).hexdigest()
 
 # Runs in a child process: a few seconds of hashing would otherwise hold the GIL.
 _SOLVER = """
@@ -66,6 +79,9 @@ class LyricsStore:
                     state TEXT NOT NULL CHECK (state IN ('pending', 'published', 'skipped', 'failed')),
                     attempts INTEGER NOT NULL DEFAULT 0, detail TEXT,
                     created_at REAL NOT NULL, updated_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS jukes_lyrics_distrust (
+                    lrclib_id INTEGER PRIMARY KEY, text_hash TEXT NOT NULL, video_id TEXT,
+                    created_at REAL NOT NULL);
             """)
 
     # -- cache --------------------------------------------------------------
@@ -90,12 +106,19 @@ class LyricsStore:
         now = self.clock()
         lines = result.get('lines') or []
         plain = result.get('plain_lyrics') or '\n'.join(line['text'] for line in lines)
-        if not plain.strip():
+        if not plain.strip() or not _handmade(result):
             return
         payload = json.dumps({'meta': meta, 'lines': lines, 'plain_lyrics': plain, 'source': result['source'],
-                              'attribution': result.get('attribution'),
+                              'caption_kind': result.get('caption_kind'), 'attribution': result.get('attribution'),
                               'subtitle_video_id': result.get('subtitle_video_id')}, ensure_ascii=False)
         with self.store.transaction() as connection:
+            row = connection.execute('SELECT payload, state FROM jukes_lyrics_contrib WHERE video_id = ?',
+                                     (video_id,)).fetchone()
+            if row and row['state'] == 'published' and not _handmade(json.loads(row['payload'])):
+                # We published machine captions for this song; real lyrics replace that record.
+                connection.execute("UPDATE jukes_lyrics_contrib SET payload = ?, state = 'pending', attempts = 0, "
+                                   "detail = 'replaces_asr', updated_at = ? WHERE video_id = ?", (payload, now, video_id))
+                return
             connection.execute("INSERT OR IGNORE INTO jukes_lyrics_contrib VALUES (?, ?, 'pending', 0, NULL, ?, ?)",
                                (video_id, payload, now, now))
             if lines and result['source'] != 'youtube_captions':
@@ -115,6 +138,21 @@ class LyricsStore:
         with self.store.transaction() as connection:
             connection.execute('UPDATE jukes_lyrics_contrib SET state = ?, detail = ?, attempts = COALESCE(?, attempts), '
                                'updated_at = ? WHERE video_id = ?', (state, detail, attempts, self.clock(), video_id))
+
+    # -- LRCLIB records we published from machine captions -------------------
+    def distrust(self, lrclib_id, text, video_id=None):
+        with self.store.transaction() as connection:
+            connection.execute('INSERT OR REPLACE INTO jukes_lyrics_distrust VALUES (?, ?, ?, ?)',
+                               (lrclib_id, _text_hash(text), video_id, self.clock()))
+
+    def distrusted(self, lrclib_id, text):
+        """True while LRCLIB still holds the machine captions we uploaded; an edit by anyone lifts it."""
+        if lrclib_id is None:
+            return False
+        with self.store.connection() as connection:
+            row = connection.execute('SELECT text_hash FROM jukes_lyrics_distrust WHERE lrclib_id = ?',
+                                     (lrclib_id,)).fetchone()
+        return bool(row) and row['text_hash'] == _text_hash(text)
 
     def counts(self):
         with self.store.connection() as connection:
@@ -149,10 +187,15 @@ class Publisher:
             return None
         video_id, payload, attempts = item
         meta, lines = payload['meta'], payload.get('lines') or []
+        if not _handmade(payload):
+            self.queue.mark(video_id, 'skipped', 'machine_captions')
+            return 'skipped'
         signature = {'track_name': meta['title'], 'artist_name': meta['artist'],
                      'album_name': meta.get('album') or '', 'duration': str(meta['duration_s'])}
         try:
             existing = Lyrics._record(self.fetch('get', signature), meta['duration_s'] * 1000)
+            if existing and self.queue.distrusted(existing['lrclib_id'], existing['plain_lyrics']):
+                existing = None  # our own machine-caption upload: replace it
             if existing and existing['sync'] in ('line', 'word', 'instrumental'):
                 self.queue.mark(video_id, 'skipped', 'lrclib_has_timed')
                 return 'skipped'
@@ -195,3 +238,51 @@ class Publisher:
                 except Exception:
                     log.warning('Lyrics contribution loop error')
         threading.Thread(target=loop, name='lyrics-contrib', daemon=True).start()
+
+
+def distrust_published_captions(lyrics_store, fetch=None, pause=1.0):
+    """One-off: list our published caption uploads that are machine-made and still unchanged.
+
+    The kind comes from the cached lookup (which recorded it); when it is gone, the upload is
+    treated as machine-made, since nearly all were. Returns how many records were listed.
+    """
+    from .lyrics import Lyrics
+    fetch = fetch or Lyrics._lrclib_fetch
+    with lyrics_store.store.connection() as connection:
+        rows = connection.execute("SELECT video_id, payload FROM jukes_lyrics_contrib WHERE state = 'published'").fetchall()
+    listed = 0
+    for row in rows:
+        payload = json.loads(row['payload'])
+        if payload.get('source') != 'youtube_captions':
+            continue
+        cached = lyrics_store.get('v:' + row['video_id'])
+        if isinstance(cached, dict) and cached.get('caption_kind') == 'subtitles':
+            payload['caption_kind'] = 'subtitles'
+            with lyrics_store.store.transaction() as connection:
+                connection.execute('UPDATE jukes_lyrics_contrib SET payload = ? WHERE video_id = ?',
+                                   (json.dumps(payload, ensure_ascii=False), row['video_id']))
+            continue
+        meta = payload['meta']
+        try:
+            data = fetch('get', {'track_name': meta['title'], 'artist_name': meta['artist'],
+                                 'album_name': meta.get('album') or '', 'duration': str(meta['duration_s'])})
+        except Exception:
+            log.warning('LRCLIB lookup failed during caption backfill')
+            data = None
+        if isinstance(data, dict) and data.get('id') is not None and \
+                _text_hash(data.get('plainLyrics')) == _text_hash(payload.get('plain_lyrics')):
+            lyrics_store.distrust(data['id'], payload['plain_lyrics'], row['video_id'])
+            listed += 1
+        time.sleep(pause)
+    return listed
+
+
+if __name__ == '__main__':  # python -m jukes.lyrics_store distrust-captions
+    import os
+    from .store import Store
+    logging.basicConfig(level=logging.INFO)
+    if sys.argv[1:] != ['distrust-captions']:
+        sys.exit('usage: python -m jukes.lyrics_store distrust-captions')
+    from pathlib import Path
+    store = LyricsStore(Store(Path(os.environ.get('JUKES_DB_PATH') or '/data/jukes.sqlite3')))
+    print('distrusted', distrust_published_captions(store))

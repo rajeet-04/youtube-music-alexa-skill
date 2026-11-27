@@ -75,7 +75,7 @@ def test_all_caption_fetches_failing_is_upstream_error(monkeypatch):
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def extract_info(self, url, download, process):
-            return {'duration': 200, 'automatic_captions': {'en': [{'ext': 'json3', 'url': 'u'}]}}
+            return {'duration': 200, 'subtitles': {'en': [{'ext': 'json3', 'url': 'u'}]}}
         def urlopen(self, url): raise OSError('timedtext 429')
 
     monkeypatch.setattr(yt_dlp, 'YoutubeDL', FakeDL)
@@ -381,11 +381,11 @@ def test_word_synced_copy_beats_a_line_synced_exact_match():
     word = {**line, 'id': 2, 'duration': 201, 'hasWordSync': True, 'lyricsfile': "version: '1.0'\nlines:\n- text: Yeah\n  words: []\n"}
     far = {**word, 'id': 3, 'duration': 204}
     fetch = lambda kind, params: line if kind == 'get' else [line, far, word]
-    assert Lyrics._lrclib.__get__(type('L', (), {'_lrclib_fetch': staticmethod(fetch), '_record': staticmethod(Lyrics._record)})())(
+    assert Lyrics._lrclib.__get__(type('L', (), {'_lrclib_fetch': staticmethod(fetch), '_record': staticmethod(Lyrics._record), '_distrusted': lambda self, r: False})())(
         'Blinding Lights', 'The Weeknd', '', 200_000)['lrclib_id'] == 2
     # no word-synced copy close enough: the exact match stays
     fetch = lambda kind, params: line if kind == 'get' else [line, far]
-    assert Lyrics._lrclib.__get__(type('L', (), {'_lrclib_fetch': staticmethod(fetch), '_record': staticmethod(Lyrics._record)})())(
+    assert Lyrics._lrclib.__get__(type('L', (), {'_lrclib_fetch': staticmethod(fetch), '_record': staticmethod(Lyrics._record), '_distrusted': lambda self, r: False})())(
         'Blinding Lights', 'The Weeknd', '', 200_000)['lrclib_id'] == 1
 
 
@@ -423,10 +423,9 @@ def test_hindi_song_keeps_its_own_words_not_the_english_translation(monkeypatch)
             return __import__('io').BytesIO(json.dumps(hindi).encode())
 
     monkeypatch.setattr(yt_dlp, 'YoutubeDL', FakeDL)
-    result = Lyrics()._youtube('abcdefghijk', 200000, [])
-    assert [l['text'] for l in result['lines']] == ['तेरे बिना', 'जी हुज़ूर']
-    assert result['language'] == 'hi'
-    assert fetched and all('tlang' not in url and 'english' not in url for url in fetched)
+    # The Hindi words exist only as ASR, which is never used; the English track is a translation.
+    assert Lyrics()._youtube('abcdefghijk', 200000, []) is None
+    assert fetched == []
 
 
 def test_captions_cached_under_older_rules_are_fetched_again(tmp_path, monkeypatch):
@@ -454,7 +453,7 @@ def test_captions_are_published_only_where_lrclib_has_nothing_or_wrong_timing(tm
     plain = {'id': 1, 'duration': 222, 'plainLyrics': 'typed by a person'}
     coarse = {'id': 2, 'duration': 222, 'syncedLyrics': '\n'.join(f'[00:{s:02d}.00] x' for s in range(0, 60, 10))}
     for vid, existing, state in (('a', plain, 'skipped'), ('b', coarse, 'published'), ('c', None, 'published')):
-        store.offer(vid, {'source': 'youtube_captions', 'lines': lines}, meta)
+        store.offer(vid, {'source': 'youtube_captions', 'caption_kind': 'subtitles', 'lines': lines}, meta)
         assert Publisher(store, post=post, fetch=lambda *a, e=existing: e).run_once() == state
 
 
@@ -464,7 +463,8 @@ def test_timed_captions_are_offered_for_contribution(monkeypatch):
     monkeypatch.setattr(service, '_rows', lambda: [])
     monkeypatch.setattr(service, '_lrclib', lambda *a: None)
     monkeypatch.setattr(service, '_music', lambda *a: None)
-    monkeypatch.setattr(service, '_youtube', lambda *a: {'source': 'youtube_captions', 'sync': 'line', 'lines': []})
+    monkeypatch.setattr(service, '_youtube', lambda *a: {'source': 'youtube_captions', 'sync': 'line', 'lines': [],
+                                                          'caption_kind': 'subtitles'})
     monkeypatch.setattr(service, 'track_metadata', lambda *a: {'title': 'T'})
     service.lookup('t', 'a', video_id='abcdefghijk')
     assert store.offers == [('abcdefghijk', 'youtube_captions', {'title': 'T'})]
@@ -476,5 +476,128 @@ def test_captions_never_replace_queued_typed_lyrics(tmp_path):
     store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
     meta = {'title': 'T', 'artist': 'A', 'duration_s': 222}
     store.offer('a', {'source': 'youtube_music', 'plain_lyrics': 'typed'}, meta)
-    store.offer('a', {'source': 'youtube_captions', 'lines': [{'text': 'asr', 'start_ms': 0}]}, meta)
+    store.offer('a', {'source': 'youtube_captions', 'caption_kind': 'subtitles', 'lines': [{'text': 'cc', 'start_ms': 0}]}, meta)
     assert store.next_pending()[1]['source'] == 'youtube_music'
+
+
+# -- machine (ASR) captions: never served, never published, and our old uploads are distrusted --
+
+def _hold_out_asr():
+    # What YouTube's speech recognition made of "Hold Out" (P_PX7zL2eTk), uploaded to LRCLIB 40282478.
+    words = ['Give me', 'the', 'Yeah.', 'Can you', 'Make us hold out more.', 'Oh no.', 'No more.']
+    return [{'text': w, 'start_ms': 240 + i * 9000} for i, w in enumerate(words)]
+
+
+def test_automatic_captions_are_never_read(monkeypatch):
+    import yt_dlp
+    fetched = []
+
+    class FakeDL:
+        def __init__(self, opts): self.cookiejar = type('J', (), {'set_cookie': lambda *a: None})()
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def extract_info(self, url, download, process):
+            return {'duration': 249, 'automatic_captions': {'en-orig': [{'ext': 'json3', 'url': 'asr'}],
+                                                            'en': [{'ext': 'json3', 'url': 'asr'}]}}
+        def urlopen(self, url):
+            fetched.append(url)
+            return __import__('io').BytesIO(b'{"events": [{"tStartMs": 240, "segs": [{"utf8": "Give me"}]}]}')
+
+    monkeypatch.setattr(yt_dlp, 'YoutubeDL', FakeDL)
+    assert Lyrics()._youtube('P_PX7zL2eTk', 249000, []) is None
+    assert fetched == []
+
+
+def test_machine_captions_are_not_queued_or_published(tmp_path):
+    from jukes.lyrics_store import LyricsStore, Publisher
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    meta = {'title': 'Hold Out', 'artist': 'Shareh, Umair, Talha Anjum', 'duration_s': 249}
+    store.offer('P_PX7zL2eTk', {'source': 'youtube_captions', 'caption_kind': 'automatic_captions',
+                                'lines': _hold_out_asr()}, meta)
+    store.offer('old', {'source': 'youtube_captions', 'lines': _hold_out_asr()}, meta)  # kind unknown
+    assert store.counts() == {}
+    # A row queued before this rule existed is refused by the publisher too.
+    with store.store.transaction() as c:
+        c.execute("INSERT INTO jukes_lyrics_contrib VALUES ('q', ?, 'pending', 0, NULL, 0, 0)",
+                  (json.dumps({'meta': meta, 'lines': _hold_out_asr(), 'plain_lyrics': 'x',
+                               'source': 'youtube_captions'}),))
+    post = lambda *a, **k: pytest.fail('must not publish machine captions')
+    assert Publisher(store, post=post, fetch=lambda *a: None).run_once() == 'skipped'
+
+
+def test_our_asr_upload_on_lrclib_is_ignored_until_someone_fixes_it(tmp_path, monkeypatch):
+    from jukes.lyrics_store import LyricsStore
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    plain = '\n'.join(l['text'] for l in _hold_out_asr())
+    ours = {'id': 40282478, 'trackName': 'Hold Out', 'artistName': 'Shareh, Umair, Talha Anjum', 'duration': 249.0,
+            'plainLyrics': plain, 'syncedLyrics': '\n'.join(f'[0{i}:00.00] {t}' for i, t in enumerate(plain.split('\n')))}
+    store.distrust(40282478, plain, 'P_PX7zL2eTk')
+    service = Lyrics(contributions=store)
+    _lrclib_replies(monkeypatch, ours, [ours])
+    assert service._lrclib('Hold Out', 'Shareh, Talha Anjum, Umair', '', 249000) is None
+    fixed = {**ours, 'plainLyrics': 'typed by a person', 'syncedLyrics': '[00:10.00] typed\n[00:20.00] by a person'}
+    _lrclib_replies(monkeypatch, fixed, [fixed])
+    assert service._lrclib('Hold Out', 'Shareh, Talha Anjum, Umair', '', 249000)['lrclib_id'] == 40282478
+
+
+def test_cached_lrclib_hit_on_a_distrusted_record_is_looked_up_again(tmp_path, monkeypatch):
+    from jukes.lyrics_store import LyricsStore
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    service = Lyrics(store=store, contributions=store)
+    key = service.cache_key('Hold Out', 'a', '', None, 'P_PX7zL2eTk')
+    store.put(key, {'source': 'lrclib', 'sync': 'line', 'lrclib_id': 7, 'plain_lyrics': 'Give me\nthe'}, 3600)
+    store.distrust(7, 'Give me\nthe', 'P_PX7zL2eTk')
+    fresh = {'source': 'youtube_music', 'sync': 'line'}
+    monkeypatch.setattr(service, '_resolve', lambda *args: (fresh, False))
+    assert service.lookup('Hold Out', 'a', video_id='P_PX7zL2eTk') == fresh
+
+
+def test_real_lyrics_requeue_a_published_asr_song_and_replace_our_record(tmp_path):
+    from jukes.lyrics_store import LyricsStore, Publisher
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    meta = {'title': 'Hold Out', 'artist': 'Shareh, Umair, Talha Anjum', 'duration_s': 249}
+    asr = _hold_out_asr()
+    plain = '\n'.join(l['text'] for l in asr)
+    with store.store.transaction() as c:  # the state left by the old publisher
+        c.execute("INSERT INTO jukes_lyrics_contrib VALUES ('P_PX7zL2eTk', ?, 'published', 0, NULL, 0, 0)",
+                  (json.dumps({'meta': meta, 'lines': asr, 'plain_lyrics': plain, 'source': 'youtube_captions'}),))
+    store.distrust(40282478, plain, 'P_PX7zL2eTk')
+    typed = [{'text': f'verse {i}', 'start_ms': 5000 + i * 4130} for i in range(8)]
+    store.offer('P_PX7zL2eTk', {'source': 'youtube_music', 'lines': typed}, meta)
+    assert store.counts() == {'pending': 1}
+    ours = {'id': 40282478, 'duration': 249.0, 'plainLyrics': plain,
+            'syncedLyrics': '\n'.join(f'[0{i}:00.00] {l["text"]}' for i, l in enumerate(asr))}
+    posts = []
+    def post(path, body, headers=None):
+        posts.append((path, body))
+        return (200, json.dumps({'prefix': 'p', 'target': 'ff' * 32}).encode()) if path == 'request-challenge' else (201, b'')
+    assert Publisher(store, post=post, fetch=lambda *a: ours).run_once() == 'published'
+    assert posts[-1][0] == 'publish' and posts[-1][1]['plainLyrics'].startswith('verse 0')
+
+
+def test_backfill_distrusts_only_our_unchanged_asr_uploads(tmp_path):
+    from jukes.lyrics_store import LyricsStore, distrust_published_captions
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    meta = {'title': 'T', 'artist': 'A', 'duration_s': 200}
+    rows = {'asr': 'Give me\nthe', 'fixed': 'Oh no\nperson', 'handmade': 'line one\nline two'}
+    with store.store.transaction() as c:
+        for vid, plain in rows.items():
+            c.execute("INSERT INTO jukes_lyrics_contrib VALUES (?, ?, 'published', 0, NULL, 0, 0)",
+                      (vid, json.dumps({'meta': {**meta, 'title': vid}, 'lines': [], 'plain_lyrics': plain,
+                                        'source': 'youtube_captions'})))
+    store.put('v:handmade', {'source': 'youtube_captions', 'caption_kind': 'subtitles'}, 3600)
+    lrclib = {'asr': {'id': 1, 'plainLyrics': ' Give me \nthe\n'}, 'fixed': {'id': 2, 'plainLyrics': 'typed'},
+              'handmade': {'id': 3, 'plainLyrics': 'line one\nline two'}}
+    fetched = []
+    def fetch(path, params):
+        fetched.append(params['track_name'])
+        return lrclib[params['track_name']]
+    assert distrust_published_captions(store, fetch=fetch, pause=0) == 1
+    assert fetched == ['asr', 'fixed']
+    assert store.distrusted(1, 'Give me\nthe') and not store.distrusted(2, 'typed')
+    assert not store.distrusted(3, 'line one\nline two')
