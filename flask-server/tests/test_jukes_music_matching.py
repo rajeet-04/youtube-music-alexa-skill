@@ -180,6 +180,24 @@ def test_composer_requested_but_singer_credited_is_accepted_and_flagged():
     assert track.video_id == "gLBoyzFnAdE" and track.artist_relaxed and track.as_dict()["artist_relaxed"] is True
 
 
+def test_any_requested_artist_counts_and_the_search_uses_the_first():
+    # Production: Spotify lists the composers first ("Salim–Sulaiman"), YouTube Music credits the
+    # singer, and K K's same-title song is 3 s away, so the composer alone is ambiguous (no_match)
+    # and the app fell through to a provider that served the instrumental.
+    songs = [item("gLBoyzFnAdE", "Haule Haule", ["Sukhwinder Singh"], "4:24"),
+             item("WQ8Qt33xgHg", "Haule Haule - LoFi Mix", ["Sukhwinder Singh"], "3:14"),
+             item("KLO2kmYz9K8", "Haule Haule", ["K K"], "4:27"),
+             item("w68pIN3UTdk", "Haule Haule - Instrumental", ["Instrumental"], "4:39")]
+    with pytest.raises(NoMatch):
+        resolve(YT(songs=songs), "Haule Haule", "Salim–Sulaiman", 263_000)
+    queries = []
+    yt = YT(songs=songs)
+    yt.search = lambda query, **kw: queries.append(query) or YT.search(yt, query, **kw)
+    track = resolve(yt, "Haule Haule", "Salim–Sulaiman, Sukhwinder Singh", 263_000)
+    assert track.video_id == "gLBoyzFnAdE" and not track.artist_relaxed
+    assert queries == ["Haule Haule Salim–Sulaiman"]  # extra artists would pull in their other songs
+
+
 def test_uncredited_artist_is_not_guessed_when_titles_collide_or_length_is_off():
     songs = [item("aaaaaaaaaaa", "Challa", ["Rabbi"], "5:21"), item("bbbbbbbbbbb", "Challa", ["Shilpa Rao"], "5:22")]
     with pytest.raises(NoMatch):

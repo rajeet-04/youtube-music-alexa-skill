@@ -131,6 +131,16 @@ def _squash(text: str) -> str:
 
 
 def _artist_score(wanted: str, credited: tuple[str, ...]) -> float:
+    """0..1 agreement of any requested artist ("A, B") with the credits."""
+    return max(_one_artist_score(name, credited) for name in [wanted, *_requested_artists(wanted)])
+
+
+def _requested_artists(artist: str) -> list[str]:
+    """The app sends every credited artist as "A, B"; Bollywood lists the composer first."""
+    return [a.strip() for a in (artist or "").split(", ") if a.strip()]
+
+
+def _one_artist_score(wanted: str, credited: tuple[str, ...]) -> float:
     """0..1 artist agreement; "Lash Curry" equals the credit "Lashcurry" (spacing is not identity)."""
     flat = _squash(wanted)
     if not flat:
@@ -458,7 +468,8 @@ class Music:
 
     def _by_title(self, client: Any, selector: TrackSelector) -> Track:
         title, artist = selector.title or "", selector.artist or ""
-        query = f"{_core_title(title)} {artist}".strip()
+        # Main artist only: every extra artist in the query pulls in their other songs.
+        query = f"{_core_title(title)} {(_requested_artists(artist) or [''])[0]}".strip()
         songs = self._search(client, query)
         miss: MusicError
         try:
@@ -500,7 +511,7 @@ class Music:
             title_score = max(_score(form, track.title) for form in forms)
             artist_score = _artist_score(artist, track.artists) if artist else 1.0
             if title_credit and artist and artist_score < 0.9:
-                artist_score = max(artist_score, _score(artist, track.title))
+                artist_score = max(artist_score, *(_score(a, track.title) for a in _requested_artists(artist)))
             if any_artist:
                 if title_score < 1.0 or not selector.duration_ms:
                     continue
