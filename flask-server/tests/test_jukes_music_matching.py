@@ -188,14 +188,33 @@ def test_any_requested_artist_counts_and_the_search_uses_the_first():
              item("WQ8Qt33xgHg", "Haule Haule - LoFi Mix", ["Sukhwinder Singh"], "3:14"),
              item("KLO2kmYz9K8", "Haule Haule", ["K K"], "4:27"),
              item("w68pIN3UTdk", "Haule Haule - Instrumental", ["Instrumental"], "4:39")]
-    with pytest.raises(NoMatch):
-        resolve(YT(songs=songs), "Haule Haule", "Salim–Sulaiman", 263_000)
     queries = []
     yt = YT(songs=songs)
     yt.search = lambda query, **kw: queries.append(query) or YT.search(yt, query, **kw)
     track = resolve(yt, "Haule Haule", "Salim–Sulaiman, Sukhwinder Singh", 263_000)
     assert track.video_id == "gLBoyzFnAdE" and not track.artist_relaxed
     assert queries == ["Haule Haule Salim–Sulaiman"]  # extra artists would pull in their other songs
+
+
+def test_composer_only_request_takes_the_top_hit_when_it_is_clearly_nearest():
+    # Older apps send only the first artist. The query names the composer, so the top hit with
+    # the length 1 s off beats K K's same-title song 4 s off.
+    songs = [item("gLBoyzFnAdE", "Haule Haule", ["Sukhwinder Singh"], "4:24"),
+             item("dVAh3KVFXaw", "Haule Haule (Live) (Live)", ["Tabish Pasha"], "2:48"),
+             item("KLO2kmYz9K8", "Haule Haule", ["K K"], "4:27"),
+             item("w68pIN3UTdk", "Haule Haule - Instrumental", ["Instrumental"], "4:39")]
+    track = resolve(YT(songs=songs), "Haule Haule", "Salim–Sulaiman", 263_000)
+    assert track.video_id == "gLBoyzFnAdE" and track.artist_relaxed
+    # The nearest song ranked below the other one is still a guess.
+    with pytest.raises(NoMatch):
+        resolve(YT(songs=[songs[2], songs[0]]), "Haule Haule", "Salim–Sulaiman", 263_000)
+
+
+@pytest.mark.parametrize("title", ["Flute Version: Haule Haule", "Haule Haule - Piano Version", "Haule Haule (Guitar)"])
+def test_instrument_renditions_are_not_the_song(title):
+    yt = YT(songs=[item("aVvCjRVYpp8", title, ["Salim-Sulaiman"], "4:25")])
+    with pytest.raises(RejectedMatch):
+        resolve(yt, "Haule Haule", "Salim–Sulaiman, Sukhwinder Singh", 263_000)
 
 
 def test_uncredited_artist_is_not_guessed_when_titles_collide_or_length_is_off():

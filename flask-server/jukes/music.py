@@ -25,6 +25,9 @@ _MODIFIER_TOKENS = {
     "cover", "covers", "karaoke", "remix", "remixes", "instrumental", "acoustic", "unplugged",
     "live", "lofi", "slowed", "reverb", "mashup", "megamix", "medley", "remake", "parody",
     "8d", "nightcore", "tribute", "reprise", "sped",
+    # Instrument renditions ("Flute Version: Haule Haule") are instrumentals by another name.
+    "flute", "piano", "guitar", "violin", "sitar", "sax", "saxophone", "tabla", "harmonium", "santoor",
+    "shehnai", "veena", "ukulele", "cello", "drum", "drums", "orchestral", "symphony", "ringtone", "bgm",
 }
 _PROMO_TOKENS = {"teaser", "trailer", "promo", "preview", "snippet", "announcement"}
 
@@ -541,8 +544,11 @@ class Music:
         if any_artist:
             ranked.sort(key=lambda r: r[2])  # nearest length first
             # Several songs sharing the title only resolve when one is clearly the same recording
-            # (within 3 s) and the next is 5 s or more further away; otherwise do not guess.
-            if not ranked or (len(ranked) > 1 and not (ranked[0][2] <= 3_000 and ranked[1][2] - ranked[0][2] >= 5_000)):
+            # (within 3 s) and the next is 5 s or more further away, or 3 s when the nearest is also
+            # the top search hit (the query names the requested artist); otherwise do not guess.
+            if not ranked or (len(ranked) > 1 and not (ranked[0][2] <= 3_000 and (
+                    ranked[1][2] - ranked[0][2] >= 5_000
+                    or (ranked[0][3] == min(r[3] for r in ranked) and ranked[1][2] - ranked[0][2] >= 3_000)))):
                 raise NoMatch("no matching song")
             return replace(ranked[0][4], artist_relaxed=True)
         if not ranked:
