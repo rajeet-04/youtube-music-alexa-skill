@@ -15,6 +15,9 @@ Rules learnt from real songs:
 - A record claiming 167 s with stamps to 3:32 is inconsistent: not trusted.
 - Official subtitles carry "lyric\\ntranslation"; only the lyric line is kept.
 - Other videos of a song differ in length (intro, outro): only audio alignment maps them.
+- Speech-recognition captions are never trusted, timed or published. The one use: a Hindi or Urdu
+  song with nothing else gets them as cleaned plain text, flagged `auto_generated`, never cached
+  and never offered to LRCLIB (see `auto_caption_text`).
 """
 
 from __future__ import annotations
@@ -45,6 +48,9 @@ WORD_SYNC_TOLERANCE_MS = 2_000  # a word-synced copy wins only when its length i
 LENGTH_TOLERANCE_MS = 3_000   # a YouTube video vs the song, without alignment
 LANGUAGES = ('en', 'hi', 'ur')
 CAPTION_RULES = 4             # bump when caption parsing changes: older cached captions are fetched again
+AUTO_MIN_WORDS = 40            # less than this from speech recognition is noise, not a song
+AUTO_MIN_LINE_WORDS = 3        # shorter recognition windows ("का", "मौका") are joined to the next
+AUTO_INDIC_SHARE = 0.9         # letters in Devanagari or Arabic script: the sung language, not a mislabel
 HIT_TTL = 30 * 86400
 MISS_TTL = 86400
 UPGRADE_TTL = 15 * 60          # plain result cached while the background upgrade runs
@@ -186,6 +192,34 @@ def caption_lines(payload, kind='automatic_captions'):
                                 if isinstance(s.get('tOffsetMs', 0), int) and s.get('tOffsetMs', 0) >= 0]
         lines.append(line)
     return lines
+
+
+def auto_caption_text(lines):
+    """Plain text from speech-recognition caption lines, or None when it is not worth showing.
+
+    Rules from 55 sampled Hindi songs: sound labels ([संगीत], [गाना गाने की आवाज़], [प्रशंसा]...)
+    are already gone from `caption_lines`; the recogniser cuts a line every few words, so
+    fragments of under three words are joined to their neighbour; YouTube sometimes labels a
+    Hindi song as Thai or English and recognises nonsense, so text that is not mostly Devanagari
+    or Arabic script is dropped; a handful of words is hallucination over music.
+    """
+    rows, pending = [], []
+    for line in lines:
+        pending += str(line.get('text') or '').split()
+        if len(pending) >= AUTO_MIN_LINE_WORDS:
+            rows.append(' '.join(pending))
+            pending = []
+    if pending:
+        if rows:
+            rows[-1] += ' ' + ' '.join(pending)
+        else:
+            rows.append(' '.join(pending))
+    text = '\n'.join(rows)
+    letters = [c for c in text if c.isalpha()]
+    indic = sum('\u0900' <= c <= '\u097f' or '\u0600' <= c <= '\u06ff' for c in letters)
+    if len(text.split()) < AUTO_MIN_WORDS or not letters or indic < AUTO_INDIC_SHARE * len(letters):
+        return None
+    return text
 
 
 # -- audio for alignment ----------------------------------------------------
@@ -359,14 +393,19 @@ class Lyrics:
             yield downloader
 
     @staticmethod
+    def _sung_language(info):
+        """The language YouTube recognised in the audio ("hi" for the "hi-orig" track), or None."""
+        return next((lang.lower().split('-')[0] for lang in info.get('automatic_captions') or {}
+                     if lang.endswith('-orig')), None)
+
+    @staticmethod
     def _tracks(downloader, info, kinds):
         """Caption lines of the first usable track: (lines, language, kind), or None."""
         attempts = failures = 0
         # yt-dlp marks the ASR track in the sung language "<lang>-orig". When it is known, only
         # tracks in that language count: a Hindi song gets Hindi (or Urdu, the same speech) lyrics,
         # never an English translation, even one an uploader typed in.
-        sung = next((lang.lower().split('-')[0] for lang in info.get('automatic_captions') or {}
-                     if lang.endswith('-orig')), None)
+        sung = Lyrics._sung_language(info)
         order = {'en': ['en'], 'hi': ['hi', 'ur'], 'ur': ['ur', 'hi']}.get(sung, list(LANGUAGES))
 
         def own(fmts):
@@ -430,6 +469,39 @@ class Lyrics:
                   'duration_ms': round(actual * 1000) if isinstance(actual, (int, float)) else None,
                   'lines': lines, 'plain_lyrics': '\n'.join(line['text'] for line in lines)}
         return self._checked(result, duration)
+
+    def _auto_captions(self, video_id, duration, rows):
+        """Cleaned speech-recognition text for a Hindi or Urdu song, plain and flagged; or None."""
+        with self._ydl(rows) as downloader:
+            info = downloader.extract_info('https://www.youtube.com/watch?v=' + video_id, download=False, process=False)
+            actual = info.get('duration')
+            if duration and (not isinstance(actual, (int, float)) or abs(actual * 1000 - duration) > LENGTH_TOLERANCE_MS):
+                return None
+            # English or Thai "recognised" from a Hindi song is nonsense; only hi/ur are read.
+            if self._sung_language(info) not in ('hi', 'ur'):
+                return None
+            found = self._tracks(downloader, info, ('automatic_captions',))
+        if not found or not (text := auto_caption_text(found[0])):
+            return None
+        return {'source': 'youtube_auto_captions', 'sync': 'none', 'auto_generated': True, 'verified': False,
+                'video_id': video_id, 'language': found[1], 'caption_kind': 'automatic_captions',
+                'plain_lyrics': text}
+
+    def _auto(self, video_id, duration):
+        """Last resort, fetched per request: the result is never stored or offered to LRCLIB."""
+        if not video_id or not self._permits.acquire(blocking=False):
+            return None
+        try:
+            try:
+                rows = self._rows()
+            except Exception:
+                rows = []
+            return self._auto_captions(video_id, duration, rows)
+        except Exception:
+            log.warning('Automatic captions unavailable')
+            return None
+        finally:
+            self._permits.release()
 
     @staticmethod
     def _checked(result, duration):
@@ -610,7 +682,11 @@ class Lyrics:
                 hit and hit.get('source') in ('youtube_captions', 'youtube_subtitles')
                 and hit.get('caption_rules') != CAPTION_RULES) and not self._distrusted(hit):
             if hit is None:
-                return None
+                # A cached "nothing" still gets the uncached last resort.
+                auto = self._auto(video_id, duration)
+                with self._lock:
+                    upgrading = key in self._pending
+                return {**auto, 'upgrading': True} if auto and upgrading else auto
             return hit
         if not self._permits.acquire(blocking=False):
             raise ApiError(503, 'lyrics_busy', 'lyrics service is busy', True)
@@ -620,14 +696,17 @@ class Lyrics:
             self._permits.release()
         if result is None and failed:
             raise ApiError(502, 'lyrics_upstream_error', 'lyrics source unavailable', True)
+        auto = self._auto(video_id, duration) if result is None else None
         if video_id and duration and (result is None or result['sync'] == 'none') and self.audio and self.store:
             placeholder = {**result, 'upgrading': True} if result else None
             # Written before the job starts: a fast job must not be overwritten by it.
             self.store.put(key, placeholder, UPGRADE_TTL)
             if self._schedule(key, title, artist, video_id, duration, result):
                 if result is None:
+                    if auto:
+                        return {**auto, 'upgrading': True}
                     raise ApiError(404, 'lyrics_not_found', 'lyrics not found yet', True, '60')
                 return placeholder
         if self.store and not failed:
             self.store.put(key, result, HIT_TTL if result else MISS_TTL)
-        return result
+        return result if result is not None else auto

@@ -2,8 +2,17 @@ import json
 
 import pytest
 
-from jukes.lyrics import CAPTION_RULES, Lyrics, caption_lines
+from jukes.lyrics import CAPTION_RULES, Lyrics, auto_caption_text, caption_lines
 from jukes.routes import ApiError
+
+
+_REAL_AUTO_CAPTIONS = Lyrics._auto_captions
+
+
+@pytest.fixture(autouse=True)
+def _no_auto_captions(monkeypatch):
+    # The speech-recognition last resort would reach YouTube; tests that want it override this.
+    monkeypatch.setattr(Lyrics, '_auto_captions', lambda *a: None)
 
 
 def test_caption_offsets_preserve_segments_and_skip_labels():
@@ -601,3 +610,95 @@ def test_backfill_distrusts_only_our_unchanged_asr_uploads(tmp_path):
     assert fetched == ['asr', 'fixed']
     assert store.distrusted(1, 'Give me\nthe') and not store.distrusted(2, 'typed')
     assert not store.distrusted(3, 'line one\nline two')
+
+
+# -- speech-recognition last resort: Hindi/Urdu only, plain, flagged, never stored --------------
+
+# Real shapes from sampled Hindi songs: label events, empty line-break events, one-word windows.
+_HINDI_ASR = ['[संगीत]', 'तेरी आंखों में डूबा ये दिल', '\n', '[गाना गाने की आवाज़] कहीं ढूंढता फिरा एक',
+              'नजर नहीं रात बीती [संगीत] मगर बात रह', 'का', '[संगीत]', 'मौका', 'मिलेगा', '[प्रशंसा]']
+
+
+def _asr_lines(events, repeat=1):
+    payload = {'events': [{'tStartMs': i * 1000, 'segs': [{'utf8': e, 'tOffsetMs': 0}]}
+                          for i, e in enumerate(events * repeat)]}
+    return caption_lines(payload, 'automatic_captions')
+
+
+def test_auto_text_drops_labels_and_joins_fragments():
+    text = auto_caption_text(_asr_lines(_HINDI_ASR, repeat=3))
+    assert text and '[' not in text and ']' not in text
+    rows = text.split('\n')
+    assert all(len(row.split()) >= 3 for row in rows)
+    assert 'का मौका मिलेगा' in text  # one-word windows are not left as lines of their own
+
+
+@pytest.mark.parametrize('label', ['[संगीत]', '[गाना गाने की आवाज़]', '[प्रशंसा]', '[चीखने की आवाज़]', '[हंसी]'])
+def test_every_observed_sound_label_is_removed(label):
+    text = auto_caption_text(_asr_lines([f'{label} तेरी आंखों में डूबा ये दिल', 'कहीं ढूंढता फिरा एक नजर'], repeat=8))
+    assert text and label not in text
+
+
+def test_auto_text_rejects_thin_or_wrong_script_recognition():
+    assert auto_caption_text(_asr_lines(_HINDI_ASR)) is None  # a handful of words over music
+    english = ["I'm one bottle now.", "I'm feeling it tonight."]  # a Hindi rap "recognised" as English
+    assert auto_caption_text(_asr_lines(english, repeat=20)) is None
+    thai = ['มี แค่ Server เธอ', 'แค่เธอ เดินพี่ให้สัญญา']
+    assert auto_caption_text(_asr_lines(thai, repeat=20)) is None
+
+
+def _auto_downloader(monkeypatch, info, payload):
+    import yt_dlp
+    monkeypatch.setattr(Lyrics, '_auto_captions', _REAL_AUTO_CAPTIONS)  # undo the autouse stub
+
+    class FakeDL:
+        def __init__(self, opts): self.cookiejar = type('J', (), {'set_cookie': lambda *a: None})()
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def extract_info(self, url, download, process): return info
+        def urlopen(self, url): return __import__('io').BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(yt_dlp, 'YoutubeDL', FakeDL)
+
+
+def _hindi_payload():
+    return {'events': [{'tStartMs': i * 1000, 'segs': [{'utf8': e}]} for i, e in enumerate(_HINDI_ASR * 6)]}
+
+
+def test_hindi_auto_captions_are_plain_flagged_and_untimed(monkeypatch):
+    asr = 'https://www.youtube.com/api/timedtext?v=x&lang=hi&kind=asr&fmt=json3'
+    _auto_downloader(monkeypatch, {'duration': 161, 'automatic_captions': {
+        'en': [{'ext': 'json3', 'url': asr + '&tlang=en'}], 'hi-orig': [{'ext': 'json3', 'url': asr}]}},
+        _hindi_payload())
+    result = Lyrics()._auto_captions('mKz8_IAA-Ec', 161000, [])
+    assert result['source'] == 'youtube_auto_captions' and result['sync'] == 'none'
+    assert result['auto_generated'] is True and 'lines' not in result and '[' not in result['plain_lyrics']
+    assert Lyrics()._auto_captions('mKz8_IAA-Ec', 200000, []) is None  # not the same recording
+
+
+def test_auto_captions_need_a_hindi_or_urdu_recognition(monkeypatch):
+    _auto_downloader(monkeypatch, {'duration': 161, 'automatic_captions': {
+        'en-orig': [{'ext': 'json3', 'url': 'u'}]}}, _hindi_payload())
+    assert Lyrics()._auto_captions('mKz8_IAA-Ec', 161000, []) is None
+
+
+def test_lookup_serves_auto_captions_without_caching_or_offering_them(monkeypatch):
+    store = _MemoryStore()
+    service = Lyrics(store=store, audio=object(), contributions=store)
+    for name in ('_lrclib', '_music', '_youtube', '_official'):
+        monkeypatch.setattr(service, name, lambda *a: None)
+    auto = {'source': 'youtube_auto_captions', 'sync': 'none', 'auto_generated': True, 'plain_lyrics': 'x y z'}
+    monkeypatch.setattr(service, '_auto_captions', lambda *a: auto)
+    first = service.lookup('Gumshuda', 'Hitesh', duration=161000, video_id='mKz8_IAA-Ec')
+    assert first == {**auto, 'upgrading': True}
+    service._worker.shutdown(wait=True)
+    assert store.rows['v:mKz8_IAA-Ec'] is None and store.offers == []  # nothing of it was stored
+    again = service.lookup('Gumshuda', 'Hitesh', duration=161000, video_id='mKz8_IAA-Ec')
+    assert again == auto  # a cached "nothing" still gets the uncached last resort, fetched again
+
+
+def test_real_lyrics_always_beat_auto_captions(monkeypatch):
+    service = Lyrics()
+    monkeypatch.setattr(service, '_lrclib', lambda *a: {'source': 'lrclib', 'sync': 'line', 'lines': []})
+    monkeypatch.setattr(service, '_auto_captions', lambda *a: pytest.fail('must not be fetched'))
+    assert service.lookup('T', 'A', duration=100000, video_id='abcdefghijk')['source'] == 'lrclib'
