@@ -346,10 +346,21 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                                 "status": job.status, "pool": pool_of(job)}
         if job.status == "ready":
             view["audio_url"] = f"{base_url()}/v1/audio/{job.key.video_id}"
-        loudness_of = getattr(jobs.extractor, "loudness_of", None)
-        lufs = loudness_of(job.key.video_id) if loudness_of else None
-        if lufs is not None:
-            view["loudness_lufs"] = round(lufs, 2)
+        # Our own measurement of the cached file (LUFS + true peak) when there is one; otherwise
+        # YouTube's figure, which has no peak, so clients only use it to turn a song down.
+        loudness = getattr(jobs, "loudness", None)
+        measured = loudness.get(job.key.video_id) if loudness else None
+        if measured is not None:
+            view["loudness_lufs"] = round(measured[0], 2)
+            if measured[1] is not None:
+                view["loudness_peak"] = round(measured[1], 2)
+            view["loudness_source"] = "measured"
+        else:
+            loudness_of = getattr(jobs.extractor, "loudness_of", None)
+            lufs = loudness_of(job.key.video_id) if loudness_of else None
+            if lufs is not None:
+                view["loudness_lufs"] = round(lufs, 2)
+                view["loudness_source"] = "youtube"
         if job.status in ("failed", "evicted"):
             _, retryable = JOB_ERRORS.get(job.error_code or "", (502, True))
             view["error"] = {"code": job.error_code, "retryable": retryable}

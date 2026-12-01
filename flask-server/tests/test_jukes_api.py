@@ -180,7 +180,15 @@ def test_warmup_by_video_id_returns_metadata_shape_and_202_then_ready(env):
     assert again.get_json()["audio_url"].endswith(f"/v1/audio/{VID}")
     assert "loudness_lufs" not in again.get_json()
     env.extractor.loudness[VID] = -8.194
-    assert post(env, "/v1/warmup", {"video_id": VID}).get_json()["loudness_lufs"] == -8.19
+    body = post(env, "/v1/warmup", {"video_id": VID}).get_json()
+    assert body["loudness_lufs"] == -8.19 and body["loudness_source"] == "youtube"
+    assert "loudness_peak" not in body
+    # Our own measurement wins over YouTube's and carries the peak.
+    from jukes.loudness import Loudness
+    env.jobs.loudness = Loudness(env.cache, measurer=lambda path: (-11.234, -0.456))
+    env.jobs.loudness.measure_one(AudioKey(VID, AUDIO_POLICY))
+    body = post(env, "/v1/warmup", {"video_id": VID}).get_json()
+    assert (body["loudness_lufs"], body["loudness_peak"], body["loudness_source"]) == (-11.23, -0.46, "measured")
 
 
 def test_title_artist_selector_picks_matching_song_and_starts_download_immediately(env):

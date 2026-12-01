@@ -90,6 +90,11 @@ def build_services(config: CacheConfig | None = None) -> Services:
         max_queue_size=_int_env("JUKES_QUEUE_SIZE", 100),
         credential_provider=server_cookies.snapshot if server_cookies else None,
     )
+    if os.environ.get("JUKES_LOUDNESS", "1") != "0":
+        from .loudness import Loudness
+        jobs.loudness = Loudness(
+            cache, duty=float(os.environ.get("JUKES_LOUDNESS_DUTY", 0.2)),
+            max_load=float(os.environ.get("JUKES_LOUDNESS_MAX_LOAD", 1.0))).start()
     services = Services(
         cache=cache, jobs=jobs, music=Music(
             ClientFactory(credentials),
