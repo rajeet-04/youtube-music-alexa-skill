@@ -75,6 +75,15 @@ class Loudness:
                 (video_id,)).fetchone()
         return (row["lufs"], row["peak"]) if row else None
 
+    def get_many(self, video_ids: list[str]) -> dict[str, tuple[float, float | None]]:
+        if not video_ids:
+            return {}
+        with self.store.connection() as connection:
+            rows = connection.execute(
+                "SELECT video_id, lufs, peak FROM jukes_loudness WHERE lufs IS NOT NULL AND video_id IN (%s)"
+                % ",".join("?" * len(video_ids)), video_ids).fetchall()
+        return {row["video_id"]: (row["lufs"], row["peak"]) for row in rows}
+
     def pending(self, limit: int = 20) -> list[AudioKey]:
         with self.store.connection() as connection:
             rows = connection.execute(

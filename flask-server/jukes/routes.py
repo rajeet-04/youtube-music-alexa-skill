@@ -548,6 +548,20 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                 until_streamable=request.args.get('progressive')=='1') or job
         return jsonify(job_view(job))
 
+    @app.get("/v1/loudness")
+    def loudness_batch():
+        """Our measurements for up to 100 videos (?ids=a,b,c); videos not measured yet are left out.
+
+        Lets an app refresh the figures of songs it saved before the server had measured them.
+        """
+        throttle("poll", settings.poll_per_minute)
+        ids = [i for i in request.args.get("ids", "").split(",") if VIDEO_ID_RE.match(i)][:100]
+        loudness = getattr(jobs, "loudness", None)
+        found = loudness.get_many(ids) if loudness else {}
+        return jsonify({"loudness": {
+            vid: {"lufs": round(lufs, 2), **({"peak": round(peak, 2)} if peak is not None else {})}
+            for vid, (lufs, peak) in found.items()}})
+
     @app.route("/v1/audio/<video_id>", methods=["GET", "HEAD"])
     def audio(video_id: str):
         if not VIDEO_ID_RE.match(video_id):

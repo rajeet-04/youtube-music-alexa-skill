@@ -189,6 +189,9 @@ def test_warmup_by_video_id_returns_metadata_shape_and_202_then_ready(env):
     env.jobs.loudness.measure_one(AudioKey(VID, AUDIO_POLICY))
     body = post(env, "/v1/warmup", {"video_id": VID}).get_json()
     assert (body["loudness_lufs"], body["loudness_peak"], body["loudness_source"]) == (-11.23, -0.46, "measured")
+    other = "bbbbbbbbbbb"
+    batch = env.client.get(f"/v1/loudness?ids={VID},{other},not/valid").get_json()
+    assert batch == {"loudness": {VID: {"lufs": -11.23, "peak": -0.46}}}
 
 
 def test_title_artist_selector_picks_matching_song_and_starts_download_immediately(env):
