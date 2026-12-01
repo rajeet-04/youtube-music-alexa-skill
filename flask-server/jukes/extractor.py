@@ -6,6 +6,7 @@ codes and stderr is discarded after classification.
 
 from __future__ import annotations
 
+import collections
 import io
 import json
 import logging
@@ -176,6 +177,11 @@ class _FastSource:
             self.duration = float(self._response.headers.get("X-Duration-Seconds") or "")
         except ValueError:
             self.duration = None
+        try:
+            lufs = float(self._response.headers.get("X-Loudness-Lufs") or "")
+            self.lufs = lufs if -70.0 < lufs < 5.0 else None
+        except ValueError:
+            self.lufs = None
         self.received = 0
         self.returncode = None
         self.stdout = self
@@ -279,6 +285,20 @@ class Extractor:
         self.on_retry = None
         self.on_fast_fallback = None
         self.streams = None
+        # YouTube's loudness per video (LUFS), seen on fast-path downloads. In memory only: a hint
+        # the app uses on a song's first play; the app measures the song itself after that.
+        self._loudness: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+
+    def loudness_of(self, video_id: str) -> float | None:
+        with self._lock:
+            return self._loudness.get(video_id)
+
+    def _remember_loudness(self, video_id: str, lufs: float) -> None:
+        with self._lock:
+            self._loudness[video_id] = lufs
+            self._loudness.move_to_end(video_id)
+            while len(self._loudness) > 5000:
+                self._loudness.popitem(last=False)
 
     def prewarm(self, video_id: str) -> None:
         """Fire-and-forget: let the sidecar resolve now so the tap that follows skips ~1.5 s."""
@@ -530,6 +550,8 @@ class Extractor:
             metadata_path.unlink(missing_ok=True)
         if client == FAST_CLIENT:
             process = self._spawn_fast(key, timeout)
+            if getattr(process, "lufs", None) is not None:
+                self._remember_loudness(key.video_id, process.lufs)
             if self.streams and process.duration:
                 # The sidecar always serves itag 140 (AAC LC, ~128 kb/s): the stream-copy case.
                 metadata_path.write_text(json.dumps({"acodec": "mp4a.40.2", "abr": 128, "duration": process.duration}))

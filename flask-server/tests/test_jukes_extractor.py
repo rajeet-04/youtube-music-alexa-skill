@@ -530,6 +530,8 @@ def sidecar():
             self.send_response(status)
             self.send_header("Content-Length", str(length if length is not None else len(body)))
             self.send_header("X-Duration-Seconds", "3")
+            if video == "fast-song":
+                self.send_header("X-Loudness-Lufs", "-8.19")
             self.end_headers()
             self.wfile.write(body)
 
@@ -567,6 +569,8 @@ def test_fast_path_serves_the_song_without_spawning_ytdlp(sidecar, cache):
     assert reservation.path.read_bytes() == b"fast-audio"
     assert commands == [] and retries == []
     assert seen == ["/audio/fast-song"]
+    assert extractor.loudness_of("fast-song") == -8.19
+    assert extractor.loudness_of("other-song") is None
 
 
 @pytest.mark.parametrize("route", [

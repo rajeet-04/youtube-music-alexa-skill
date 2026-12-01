@@ -64,7 +64,7 @@ export function createResolver({ createClient, mintPot, now = Date.now,
     if (expiresAt <= now()) throw new ResolveError('expired');
     const seconds = Number(info.basic_info?.duration);
     return { url: url.toString(), length, expiresAt,
-      duration: Number.isFinite(seconds) && seconds > 0 ? seconds : null };
+      duration: Number.isFinite(seconds) && seconds > 0 ? seconds : null, lufs: loudnessOf(info, format) };
   }
 
   async function resolve(video, { refresh = false } = {}) {
@@ -117,6 +117,18 @@ export function bgutilMinter(baseUrl, fetchImpl = fetch) {
   };
 }
 
+// Integrated loudness in LUFS as YouTube measured it, for the app's volume normalization.
+// perceptual_loudness_db is absolute (matched a BS.1770 measurement of the same file within
+// 0.2 dB); loudness_db is the same value relative to YouTube's -14 LUFS reference.
+export function loudnessOf(info, format) {
+  const audio = info.player_config?.audio_config;
+  const absolute = Number(audio?.perceptual_loudness_db);
+  if (audio?.perceptual_loudness_db != null && Number.isFinite(absolute)) return absolute;
+  const relative = Number(format?.loudness_db ?? audio?.loudness_db);
+  if ((format?.loudness_db ?? audio?.loudness_db) != null && Number.isFinite(relative)) return -14 + relative;
+  return null;
+}
+
 // Writes the whole file to `res` in order while up to `parallel` ranges are in flight.
 // Before any byte is sent an upstream 403/410 re-resolves once; after that, a failure
 // destroys the response so the caller sees a short body instead of spliced audio.
@@ -146,7 +158,8 @@ export async function relay(req, res, video, { resolver, fetchImpl = fetch, chun
     for (let i = 1; i < Math.min(parallel, count); i++) opened[i] = guard(openRange(media, i));
     res.writeHead(200, { 'Content-Type': 'audio/mp4', 'Content-Length': String(media.length),
       'Cache-Control': 'no-store', 'X-Itag': String(ITAG),
-      ...(media.duration ? { 'X-Duration-Seconds': String(media.duration) } : {}) });
+      ...(media.duration ? { 'X-Duration-Seconds': String(media.duration) } : {}),
+      ...(Number.isFinite(media.lufs) ? { 'X-Loudness-Lufs': media.lufs.toFixed(2) } : {}) });
     let sent = 0;
     for (let i = 0; i < count; i++) {
       const response = await opened[i];

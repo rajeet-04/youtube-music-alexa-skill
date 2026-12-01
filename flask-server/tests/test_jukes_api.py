@@ -45,6 +45,10 @@ class FakeExtractor:
     def __init__(self):
         self.gate = None
         self.calls = []
+        self.loudness = {}
+
+    def loudness_of(self, video_id):
+        return self.loudness.get(video_id)
 
     def download(self, key, destination, snapshot):
         self.calls.append(key.video_id)
@@ -174,6 +178,9 @@ def test_warmup_by_video_id_returns_metadata_shape_and_202_then_ready(env):
     again = post(env, "/v1/warmup", {"video_id": VID})
     assert again.status_code == 200
     assert again.get_json()["audio_url"].endswith(f"/v1/audio/{VID}")
+    assert "loudness_lufs" not in again.get_json()
+    env.extractor.loudness[VID] = -8.194
+    assert post(env, "/v1/warmup", {"video_id": VID}).get_json()["loudness_lufs"] == -8.19
 
 
 def test_title_artist_selector_picks_matching_song_and_starts_download_immediately(env):

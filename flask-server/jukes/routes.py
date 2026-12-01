@@ -346,6 +346,10 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                                 "status": job.status, "pool": pool_of(job)}
         if job.status == "ready":
             view["audio_url"] = f"{base_url()}/v1/audio/{job.key.video_id}"
+        loudness_of = getattr(jobs.extractor, "loudness_of", None)
+        lufs = loudness_of(job.key.video_id) if loudness_of else None
+        if lufs is not None:
+            view["loudness_lufs"] = round(lufs, 2)
         if job.status in ("failed", "evicted"):
             _, retryable = JOB_ERRORS.get(job.error_code or "", (502, True))
             view["error"] = {"code": job.error_code, "retryable": retryable}
