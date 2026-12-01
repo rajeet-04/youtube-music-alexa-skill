@@ -116,25 +116,25 @@ class Loudness:
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._wait_for_quiet()
+            if self._stop.is_set():
+                return
+            # One at a time, newest first, so a song downloaded during the backfill goes next.
             try:
-                batch = self.pending()
+                batch = self.pending(1)
             except Exception:  # noqa: BLE001 - keep the worker alive through a locked/busy database
                 log.exception("loudness: listing failed")
                 batch = []
             if not batch:
                 self._stop.wait(self.idle_seconds)
                 continue
-            for key in batch:
-                self._wait_for_quiet()
-                if self._stop.is_set():
-                    return
-                try:
-                    cpu = self.measure_one(key)
-                except Exception:  # noqa: BLE001
-                    log.exception("loudness: video=%s", key.video_id)
-                    cpu = 1.0
-                # Rest long enough that this worker averages `duty` of one core.
-                self._stop.wait(cpu * (1 / self.duty - 1))
+            try:
+                cpu = self.measure_one(batch[0])
+            except Exception:  # noqa: BLE001
+                log.exception("loudness: video=%s", batch[0].video_id)
+                cpu = 1.0
+            # Rest long enough that this worker averages `duty` of one core.
+            self._stop.wait(cpu * (1 / self.duty - 1))
 
     def start(self) -> "Loudness":
         self._thread = threading.Thread(target=self.run, name="jukes-loudness", daemon=True)
