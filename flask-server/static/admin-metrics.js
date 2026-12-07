@@ -44,11 +44,22 @@
     container.replaceChildren();
     container.append(element('p','Backend '+current.health+' · Metrics collected since '+new Date(m.started_at*1000).toLocaleString()+
       ' · Window coverage '+Math.round(w.coverage_seconds/60)+' min. Counters have 60-second resolution.','muted'));
+    const short=v=>number(v)?v.toFixed(2)+' s':'n/a';
+    const tone=(v,warn,bad)=>!number(v)?'':v>=bad?'bad':v>=warn?'warn':'good';
+    const kpis=element('div',undefined,'vitals');container.append(kpis);
+    function kpi(label,value,cls){const k=element('div',undefined,'vital '+(cls||''));k.append(element('span',label),element('b',value));kpis.append(k);}
+    kpi('Backend',current.health,current.health==='ok'||current.health==='healthy'?'good':'warn');
+    kpi('Failure rate',formatPercent(w.failure_rate),tone(w.failure_rate,0.05,0.2));
+    kpi('P50 prep',formatSeconds(w.latency.all.p50_seconds),tone(w.latency.all.p50_seconds,6,12));
+    kpi('P95 prep',formatSeconds(w.latency.all.p95_seconds),tone(w.latency.all.p95_seconds,12,25));
+    kpi('Cache hit rate',formatPercent(w.cache_hit_rate),'');
+    kpi('Queue',count(jobs.jobs.queued)+' / '+count(jobs.queue_limit),tone(jobs.queue_utilization,0.6,0.9));
+    kpi('CPU',number(res.cpu.percent)?res.cpu.percent.toFixed(1)+'%':'n/a',tone(res.cpu.percent/100,0.7,0.9));
     const grid=element('div',undefined,'metrics-grid');container.append(grid);
     function panel(title,rows,note) {
       const p=element('div',undefined,'metric-panel');p.append(element('h3',title));
       const table=element('table');p.append(table);
-      for(const [label,value] of rows){const tr=element('tr');tr.append(element('td',label),element('td',value));table.append(tr);}
+      for(const [label,value] of rows){const tr=element('tr');const bad=/fail|reject|missing|dropped|unknown/i.test(label)&&!/rate|%/.test(String(value))&&/^[1-9]/.test(String(value));tr.append(element('td',label),element('td',value,bad?'neg':''));table.append(tr);}
       if(note)p.append(element('p',note,'muted'));grid.append(p);return p;
     }
     const lifetime=(key)=>count(life[key]||0), selected=(key)=>count(c[key]||0);
@@ -63,14 +74,14 @@
       ['Successful preparations',selected('prepare_success')],['Failed preparations',selected('prepare_failed')],
       ['Average preparation',formatSeconds(w.latency.all.average_seconds)],
       ['P50 preparation',formatSeconds(w.latency.all.p50_seconds)],['P95 preparation',formatSeconds(w.latency.all.p95_seconds)],
-      ['P99 preparation',formatSeconds(w.latency.all.p99_seconds)],['Failure rate',formatPercent(w.failure_rate)],
+      ['P99 preparation',number(w.latency.all.p99_seconds)?formatSeconds(w.latency.all.p99_seconds):'needs 100 samples'],['Failure rate',formatPercent(w.failure_rate)],
       ['Temporary failures',selected('temporary_failure')],['Terminal failures',selected('terminal_failure')],
       ['Retries',count(retries(c))],['Fallback / recovery retries',count(c.retry_fallback||0)+' / '+count(c.retry_recovery||0)],['Admission rejections',selected('admission_rejected')],
       ['Expired / evicted / missing results',count((c.eviction||0)+(c.warmup_expiration||0)+(c.missing_result||0))]
     ],'Successful preparation samples: '+w.latency.all.sample_count+(w.latency.all.sampled?' (sampled)':'')+
       '. P99 needs 100 samples. '+m.retry_coverage+'. Lifetime preparations: '+lifetime('prepare_success')+' successful / '+lifetime('prepare_failed')+' failed.');
     panel('Preparation latency by path · selected window',[
-      ...['cached','warmed','promoted','joined','cold','recovered'].map(key=>[key+' P50 / P95',formatSeconds(w.latency[key].p50_seconds)+' / '+formatSeconds(w.latency[key].p95_seconds)+' ('+w.latency[key].sample_count+' samples'+(w.latency[key].sampled?', sampled':'')+')']),
+      ...['cached','warmed','promoted','joined','cold','recovered'].map(key=>[key+' P50 / P95',short(w.latency[key].p50_seconds)+' / '+short(w.latency[key].p95_seconds)+' · n='+w.latency[key].sample_count+(w.latency[key].sampled?'*':'')]),
       ['Queue wait P95',formatSeconds(w.latency.queue.p95_seconds)],['Extraction + validation P95',formatSeconds(w.latency.extraction.p95_seconds)],
       ['Dropped latency observations',selected('latency_dropped')],['Interrupted outcome unknown',selected('prepare_outcome_unknown')]
     ],'Promoted = speculative in-flight work; joined = other in-flight work. Cold includes metadata lookup and queue wait. Recovered latency includes downtime; path differences do not prove causal savings.');
@@ -96,6 +107,10 @@
       ['Warmup expirations',selected('warmup_expiration')],['Duplicate / cached requests',count((c.warmup_duplicate||0)+(c.warmup_cached||0))]
     ],'Cohort: '+w.warmup_cohort.consumed+' consumed / '+w.warmup_cohort.completed+' completed'+(w.warmup_cohort.maturing?' (still maturing)':'')+
       '. Lifetime: '+lifetime('warmup_request')+' requests, '+lifetime('warmup_success')+' successful, '+lifetime('warmup_consumed')+' consumed; usefulness '+formatPercent(ratio(life.warmup_consumed||0,life.warmup_success||0))+'.');
+    panel('Warmup by source · selected window',[
+      ...['search','album','playlist','queue','jam','home'].map(s=>[s+' used / started',selected('warmup_used_'+s)+' / '+selected('warmup_src_'+s)]),
+      ['Resolve-only warmups',selected('warmup_resolve')]
+    ],'Started = new background downloads this trigger caused; used = later played. Resolve-only warmups only cache the match and metadata.');
     const capacity=panel('Queue and workers · current',[
       ['Queue / capacity',count(jobs.jobs.queued)+' / '+count(jobs.queue_limit)],['Queue utilization',formatPercent(jobs.queue_utilization)],
       ['Active / configured workers',count(jobs.active_workers)+' / '+count(jobs.workers)],['Worker utilization',formatPercent(jobs.worker_utilization)]
@@ -107,7 +122,7 @@
       ['Disk free',bytes(res.disk.free_bytes)],['Network RX / TX',bytes(res.network.rx_bytes)+' / '+bytes(res.network.tx_bytes)],
       ['RX / TX rate',speed(res.network.rx_bytes_per_second)+' / '+speed(res.network.tx_bytes_per_second)]
     ],'CPU: '+res.cpu.scope+'. RAM: '+res.memory.scope+'. Network: '+res.network.scope+'. Rates need two samples; network throughput is not a bandwidth limit.');
-    const trends=element('div',undefined,'trends');container.append(element('h3','Rolling trends · selected window'),trends);
+    const trends=element('div',undefined,'trends');container.append(element('h3','Rolling trends · selected window','trends-head'),trends);
     for(const [key,label,fmt] of [['average_seconds','Mean preparation',formatSeconds],['failure_rate','Failure rate',formatPercent],
       ['cache_hit_rate','Audio hit rate',formatPercent],['warmup_consumed','Warmup consumption',count]]) {
       const p=element('div',undefined,'trend');trends.append(p);p.append(element('span',label));
@@ -119,10 +134,10 @@
       const line=document.createElementNS('http://www.w3.org/2000/svg','polyline');
       line.setAttribute('points',points.filter((_,i)=>i%Math.max(1,Math.ceil(points.length/120))===0 || i===points.length-1)
         .map(t=>(4+(t.at-minAt)/Math.max(60,maxAt-minAt)*232)+','+(38-t[key]/max*34)).join(' '));
-      line.setAttribute('fill','none');line.setAttribute('stroke','#287');line.setAttribute('stroke-width','2');svg.append(line);p.append(svg);
+      line.setAttribute('fill','none');const base=document.createElementNS('http://www.w3.org/2000/svg','line');base.setAttribute('class','base');base.setAttribute('x1','4');base.setAttribute('x2','236');base.setAttribute('y1','38.5');base.setAttribute('y2','38.5');svg.append(base);line.setAttribute('stroke-width','1.5');svg.append(line);p.append(svg);
       p.append(element('span','Latest '+fmt(points.at(-1)[key])+' · '+points.length+' active minutes','muted'));
     }
-    function bar(parent,value){const b=element('div',undefined,'bar');const fill=element('i');fill.style.width=(number(value)?Math.min(100,Math.max(0,value*100)):0)+'%';b.append(fill);parent.append(b);}
+    function bar(parent,value){const b=element('div',undefined,'bar'+(number(value)?(value>=0.9?' bad':value>=0.65?' warn':''):''));const fill=element('i');fill.style.width=(number(value)?Math.min(100,Math.max(0,value*100)):0)+'%';b.append(fill);parent.append(b);}
     function speed(v){return number(v)?(v/1e6).toFixed(3)+' MB/s':'Unavailable';}
   }
   if(typeof module==='object' && module.exports) module.exports={createController,formatPercent,formatSeconds,render};
@@ -131,7 +146,7 @@
     const controller=createController({document:d,fetch:root.fetch.bind(root),render:(m,w)=>render(d,d.getElementById('metrics-content'),m,w),
       notice:text=>{d.getElementById('metrics-freshness').textContent=text;},setInterval:root.setInterval.bind(root),clearInterval:root.clearInterval.bind(root),now:Date.now});
     controller.start(JSON.parse(initial.textContent));
-    d.getElementById('metrics-window').addEventListener('change',e=>controller.select(e.target.value));
+    d.getElementById('metrics-window').addEventListener('click',e=>{const b=e.target.closest('button[data-window]');if(!b)return;for(const x of d.querySelectorAll('#metrics-window button'))x.setAttribute('aria-selected',String(x===b));controller.select(b.dataset.window);});
     d.addEventListener('visibilitychange',()=>{if(!d.hidden)controller.refresh();});
   }
 })(typeof window==='undefined'?null:window);

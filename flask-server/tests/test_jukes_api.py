@@ -29,10 +29,26 @@ VID = "abcdefghijk"
 VID2 = "bbbbbbbbbbb"
 
 
+def test_lyrics_endpoint_validation_and_result(env):
+    env.app.extensions['jukes'].lyrics = type('Lyrics', (), {
+        'lookup': lambda self, *args: {'source': 'lrclib', 'sync': 'line'},
+    })()
+    assert env.client.get('/v1/lyrics?title=Song').status_code == 400
+    assert env.client.get('/v1/lyrics?title=Song&artist=Band&video_id=invalid').status_code == 400
+    assert env.client.get('/v1/lyrics?title=Song&artist=Band&duration_ms=bad').status_code == 400
+    response = env.client.get('/v1/lyrics?title=Song&artist=Band&video_id=abcdefghijk')
+    assert response.status_code == 200
+    assert response.get_json()['sync'] == 'line'
+
+
 class FakeExtractor:
     def __init__(self):
         self.gate = None
         self.calls = []
+        self.loudness = {}
+
+    def loudness_of(self, video_id):
+        return self.loudness.get(video_id)
 
     def download(self, key, destination, snapshot):
         self.calls.append(key.video_id)
@@ -162,6 +178,20 @@ def test_warmup_by_video_id_returns_metadata_shape_and_202_then_ready(env):
     again = post(env, "/v1/warmup", {"video_id": VID})
     assert again.status_code == 200
     assert again.get_json()["audio_url"].endswith(f"/v1/audio/{VID}")
+    assert "loudness_lufs" not in again.get_json()
+    env.extractor.loudness[VID] = -8.194
+    body = post(env, "/v1/warmup", {"video_id": VID}).get_json()
+    assert body["loudness_lufs"] == -8.19 and body["loudness_source"] == "youtube"
+    assert "loudness_peak" not in body
+    # Our own measurement wins over YouTube's and carries the peak.
+    from jukes.loudness import Loudness
+    env.jobs.loudness = Loudness(env.cache, measurer=lambda path: (-11.234, -0.456))
+    env.jobs.loudness.measure_one(AudioKey(VID, AUDIO_POLICY))
+    body = post(env, "/v1/warmup", {"video_id": VID}).get_json()
+    assert (body["loudness_lufs"], body["loudness_peak"], body["loudness_source"]) == (-11.23, -0.46, "measured")
+    other = "bbbbbbbbbbb"
+    batch = env.client.get(f"/v1/loudness?ids={VID},{other},not/valid").get_json()
+    assert batch == {"loudness": {VID: {"lufs": -11.23, "peak": -0.46}}}
 
 
 def test_title_artist_selector_picks_matching_song_and_starts_download_immediately(env):
@@ -557,3 +587,66 @@ def test_overlap_metadata_failure_remains_one_failed_preparation(env, monkeypatc
     totals = env.cache.metrics.snapshot()['lifetime']
     assert totals['prepare_failed'] == 1
     assert totals.get('prepare_success', 0) == 0
+
+
+def test_resolve_only_warmup_downloads_nothing(env):
+    env.yt.items = [song(VID, "Song Name", "Some Artist", 200)]
+    r = post(env, "/v1/warmup?resolve_only=1&source=search", {"title": "Song Name", "artist": "Some Artist", "duration_ms": 200_000})
+    assert r.status_code == 200 and r.get_json()["video_id"] == VID and r.get_json()["status"] == "resolved"
+    assert env.extractor.calls == []
+    m = env.app.extensions['jukes_metrics'].snapshot()
+    assert m['lifetime']['warmup_resolve'] == 1 and m['lifetime'].get('warmup_request', 0) == 0
+
+
+def test_resolve_only_warmup_prewarms_resolver_unless_cached(env):
+    env.extractor.prewarmed = []
+    env.extractor.prewarm = env.extractor.prewarmed.append
+    env.yt.items = [song(VID, "Song Name", "Some Artist", 200)]
+    body = {"title": "Song Name", "artist": "Some Artist", "duration_ms": 200_000}
+    post(env, "/v1/warmup?resolve_only=1", body)
+    assert env.extractor.prewarmed == [VID]
+    wait_ready(env, post(env, "/v1/audio/prepare", {"video_id": VID}).get_json()["job_id"])
+    post(env, "/v1/warmup?resolve_only=1", body)
+    assert env.extractor.prewarmed == [VID]  # already downloaded: nothing to warm
+
+
+def test_music_keepalive_pings_the_client(env):
+    pings = []
+    original = env.yt.get_watch_playlist
+    env.yt.get_watch_playlist = lambda videoId, limit=1, radio=False: (pings.append(videoId), original(videoId))[1]
+    stop = env.app.extensions["jukes"].music.start_keepalive(0.01)
+    deadline = time.time() + 3
+    while len(pings) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    assert len(pings) >= 2
+
+
+def test_warmup_source_counts_start_and_first_use(env):
+    first = post(env, '/v1/warmup?source=queue', {'video_id': VID})
+    post(env, '/v1/warmup?source=queue', {'video_id': VID})  # duplicate: not counted again
+    post(env, '/v1/warmup?source=bogus', {'video_id': 'abcdefghijk'})  # unknown tag: ignored
+    wait_ready(env, first.get_json()['job_id'])
+    prepared(env)
+    m = env.app.extensions['jukes_metrics'].snapshot()['lifetime']
+    assert m['warmup_src_queue'] == 1 and m['warmup_used_queue'] == 1
+    assert not any(k.endswith('bogus') for k in m)
+
+
+def test_cold_get_audio_is_rate_limited(env):
+    app = create_app(Settings(requested_per_minute=2), env.app.extensions["jukes"])
+    client = app.test_client()
+    ids = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3"]
+    codes = [client.get(f"/v1/audio/{v}").status_code for v in ids]
+    assert 429 not in codes[:2] and codes[2] == 429  # first two start downloads, third is refused
+    assert client.get("/audio/?video_id=aaaaaaaaaa4").status_code == 429  # legacy shares the same bucket
+
+
+def test_prepare_can_wait_and_answer_ready_in_one_round_trip(env):
+    env.extractor.gate = threading.Event()
+    slow = post(env, "/v1/audio/prepare?wait=0.2", {"video_id": VID})
+    assert slow.status_code == 202 and slow.get_json()["status"] in ("queued", "downloading")  # gave up waiting
+    env.extractor.gate.set()
+    fast = post(env, "/v1/audio/prepare?wait=3", {"video_id": VID2})
+    body = fast.get_json()
+    assert fast.status_code == 200 and body["status"] == "ready" and body["audio_url"].endswith(f"/v1/audio/{VID2}")

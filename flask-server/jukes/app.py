@@ -16,6 +16,8 @@ from .guard import acquire_exclusive
 from .health import register_health
 from .identity import Identity
 from .jobs import Jobs
+from .lyrics import Lyrics, audio_source
+from .lyrics_store import LyricsStore, Publisher
 from .limits import RateLimiter, client_address, parse_networks
 from .music import Music
 from .personalization import ClientFactory, account_probe
@@ -43,6 +45,7 @@ def cache_config_from_env() -> CacheConfig:
         warmup_limit_bytes=_int_env("JUKES_WARMUP_CACHE_LIMIT_BYTES", defaults.warmup_limit_bytes),
         warmup_ttl_seconds=_int_env("JUKES_WARMUP_TTL_SECONDS", int(defaults.warmup_ttl_seconds)),
         min_free_disk_bytes=_int_env("JUKES_MIN_FREE_DISK_BYTES", defaults.min_free_disk_bytes),
+        long_item_bytes=_int_env("JUKES_LONG_ITEM_CACHE_BYTES", defaults.long_item_bytes),
     )
 
 
@@ -88,6 +91,11 @@ def build_services(config: CacheConfig | None = None) -> Services:
         max_queue_size=_int_env("JUKES_QUEUE_SIZE", 100),
         credential_provider=server_cookies.snapshot if server_cookies else None,
     )
+    if os.environ.get("JUKES_LOUDNESS", "1") != "0":
+        from .loudness import Loudness
+        jobs.loudness = Loudness(
+            cache, duty=float(os.environ.get("JUKES_LOUDNESS_DUTY", 0.2)),
+            max_load=float(os.environ.get("JUKES_LOUDNESS_MAX_LOAD", 1.0))).start()
     services = Services(
         cache=cache, jobs=jobs, music=Music(
             ClientFactory(credentials),
@@ -95,10 +103,19 @@ def build_services(config: CacheConfig | None = None) -> Services:
             # the ~1.3 s YouTube Music search for a day.
             cache_ttl=float(os.environ.get("JUKES_RESOLVE_CACHE_SECONDS", 86400)),
             negative_ttl=float(os.environ.get("JUKES_RESOLVE_MISS_SECONDS", 300)),
+            # Admin-pinned song-to-video pairs win over search (see /admin/overrides).
+            override_lookup=cache.store.get_override,
         ),
         identity=identity, credentials=credentials,
     )
     services.server_cookies = server_cookies
+    lyrics_store = LyricsStore(cache.store)
+    services.lyrics = Lyrics(server_cookies, store=lyrics_store, audio=audio_source(cache, extractor),
+                             contributions=lyrics_store)  # always queued; published only when enabled
+    if os.environ.get("JUKES_LYRICS_CONTRIBUTE") == "1":
+        Publisher(lyrics_store, interval=_int_env("JUKES_LYRICS_CONTRIBUTE_SECONDS", 600)).start()
+    if (keepalive := _int_env("JUKES_MUSIC_KEEPALIVE_SECONDS", 45)):
+        services.music.start_keepalive(keepalive)
     return services
 
 

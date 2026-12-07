@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import os
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -19,6 +24,7 @@ from .credentials import (
 from .identity import InvalidInstallationToken
 from .jobs import Job, JobQueueFull
 from .limits import RateLimiter, client_address, is_trusted_peer
+from .metrics import WARM_SOURCES
 from .models import AudioKey, CacheCapacityError
 from .music import (
     VIDEO_ID_RE, ANONYMOUS, MusicError, Track, TrackSelector, UserContext,
@@ -47,10 +53,6 @@ MUSIC_STATUS = {"no_match": 404, "match_rejected": 422, "upstream_error": 502}
 RETRY_AFTER = "3"
 
 
-class InvalidToken(Exception):
-    pass
-
-
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str, retryable: bool = False, retry_after: str | None = None):
         super().__init__(message)
@@ -67,6 +69,7 @@ class Services:
     credentials: Any = None
     limiter: Any = None
     server_cookies: Any = None
+    lyrics: Any = None
     # Optional hook for admin/readiness code; routes themselves use identity/credentials.
     context_provider: Callable[[str], UserContext] | None = None
 
@@ -236,7 +239,9 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
         return music.context(inst.installation_id, status)
 
     def selector_from_body() -> TrackSelector:
-        body = request.get_json(silent=True)
+        return selector_from_dict(request.get_json(silent=True))
+
+    def selector_from_dict(body: Any) -> TrackSelector:
         if not isinstance(body, dict):
             raise ApiError(400, "invalid_request", "expected a JSON object")
         unknown = set(body) - {"video_id", "title", "artist", "duration_ms"}
@@ -263,6 +268,20 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
             raise ApiError(MUSIC_STATUS.get(error.code, 502), error.code, str(error), error.retryable) from None
 
     metrics = cache.metrics
+    warm_src: 'OrderedDict[AudioKey, str]' = OrderedDict()  # warmups awaiting a first use, by source
+    # Warmup behaviour log: stdout (docker logs) plus /data/warmup.log (1 MB x 4, survives restarts).
+    wlog = logging.getLogger('jukes.warmup')
+    if not wlog.handlers:
+        wlog.setLevel(logging.INFO); wlog.propagate = False
+        fmt = logging.Formatter('%(asctime)s %(message)s')
+        handlers = [logging.StreamHandler()]
+        try:
+            handlers.append(logging.handlers.RotatingFileHandler(
+                Path(os.environ.get('JUKES_DB_PATH') or '/data/jukes.sqlite3').parent / 'warmup.log', maxBytes=1_000_000, backupCount=3))
+        except (OSError, AttributeError):  # no/read-only data dir (tests): stdout only
+            pass
+        for h in handlers:
+            h.setFormatter(fmt); wlog.addHandler(h)
 
     def preparation_path(key):
         entry = cache.lookup(key)
@@ -273,6 +292,10 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
     def observed_submit(key, started_at, admitted=None):
         observation = metrics.begin_preparation(started_at)
         entry, joined, category = admitted[1] if admitted else preparation_path(key)
+        src = warm_src.pop(key, None) if category in ('warmed', 'promoted') else None
+        if src:
+            metrics.record('warmup_used_' + src)
+        wlog.info('prepare path=%s video=%s warmed_by=%s', category, key.video_id, src or '-')
         try:
             job = jobs.get(admitted[0].job_id) or admitted[0] if admitted else submit(key, True)
         except ApiError:
@@ -291,6 +314,11 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
             metrics.record('joined')
         metrics.attach_preparation(observation,job.job_id,category)
         return job
+
+    def throttle_cold(key):
+        """Cold downloads started by GET /audio endpoints share the prepare limit."""
+        if cache.lookup(key) is None and not jobs.has_active(key):
+            throttle("requested", settings.requested_per_minute)
 
     def consume_ready(key):
         row = cache.store.get_audio(key)
@@ -321,6 +349,21 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                                 "status": job.status, "pool": pool_of(job)}
         if job.status == "ready":
             view["audio_url"] = f"{base_url()}/v1/audio/{job.key.video_id}"
+        # Our own measurement of the cached file (LUFS + true peak) when there is one; otherwise
+        # YouTube's figure, which has no peak, so clients only use it to turn a song down.
+        loudness = getattr(jobs, "loudness", None)
+        measured = loudness.get(job.key.video_id) if loudness else None
+        if measured is not None:
+            view["loudness_lufs"] = round(measured[0], 2)
+            if measured[1] is not None:
+                view["loudness_peak"] = round(measured[1], 2)
+            view["loudness_source"] = "measured"
+        else:
+            loudness_of = getattr(jobs.extractor, "loudness_of", None)
+            lufs = loudness_of(job.key.video_id) if loudness_of else None
+            if lufs is not None:
+                view["loudness_lufs"] = round(lufs, 2)
+                view["loudness_source"] = "youtube"
         if job.status in ("failed", "evicted"):
             _, retryable = JOB_ERRORS.get(job.error_code or "", (502, True))
             view["error"] = {"code": job.error_code, "retryable": retryable}
@@ -402,6 +445,27 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
         return response
 
     # -- versioned API -------------------------------------------------
+    @app.get('/v1/lyrics')
+    def lyrics_lookup():
+        throttle('lyrics', 20)
+        title = (request.args.get('title') or '').strip()
+        artist = (request.args.get('artist') or '').strip()
+        album = (request.args.get('album') or '').strip()
+        video_id = (request.args.get('video_id') or '').strip()
+        duration = request.args.get('duration_ms', type=int)
+        if not title or not artist or len(title) > 200 or len(artist) > 200 or len(album) > 200:
+            raise ApiError(400, 'invalid_request', 'title and artist are required (maximum 200 characters)')
+        if video_id and not VIDEO_ID_RE.fullmatch(video_id):
+            raise ApiError(400, 'invalid_request', 'invalid video_id')
+        if 'duration_ms' in request.args and (duration is None or duration <= 0 or duration > 86400000):
+            raise ApiError(400, 'invalid_request', 'invalid duration_ms')
+        if services.lyrics is None:
+            raise ApiError(503, 'lyrics_unavailable', 'lyrics service unavailable', True)
+        result = services.lyrics.lookup(title, artist, album, duration, video_id)
+        if result is None:
+            raise ApiError(404, 'lyrics_not_found', 'lyrics not found')
+        return jsonify(result)
+
     def start(requested: bool):
         throttle("http", settings.http_per_minute)
         ctx = context()
@@ -430,14 +494,36 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                 observation = metrics.begin_preparation(started_at)
                 metrics.finish_preparation(observation,success=False,duration_seconds=time.time()-started_at,retryable=error.retryable)
             raise
+        if not requested and request.args.get('resolve_only') == '1':
+            # Cheap tier: match + metadata are cached for the tap that follows; no download.
+            metrics.record('warmup_resolve')
+            prewarm = getattr(jobs.extractor, 'prewarm', None)
+            if prewarm and cache.lookup(AudioKey(track.video_id, AUDIO_POLICY)) is None:
+                prewarm(track.video_id)
+            wlog.info('warm outcome=resolved src=%s video=%s title=%r', request.args.get('source', '-'), track.video_id, track.title)
+            return jsonify({**track.as_dict(), "job_id": "", "status": "resolved"})
         key = AudioKey(track.video_id, AUDIO_POLICY)
         if request.args.get('progressive')=='1' and streams: streams.request(key)
-        if admitted is None and not jobs.has_active(key) and cache.lookup(key) is None:  # only genuinely new work
+        fresh = admitted is None and not jobs.has_active(key) and cache.lookup(key) is None
+        if fresh:  # only genuinely new work
             if requested:
                 throttle("requested", settings.requested_per_minute)
             else:
                 throttle("warmup", settings.warmup_per_minute)
         job = observed_submit(key, started_at, admitted) if requested else submit(key, False)
+        if not requested:
+            wlog.info('warm outcome=%s src=%s video=%s title=%r', 'started' if fresh else
+                      ('cached' if job.status == 'ready' else 'duplicate'), request.args.get('source', '-'), track.video_id, track.title)
+        if fresh and not requested and (src := request.args.get('source')) in WARM_SOURCES:
+            metrics.record('warmup_src_' + src)
+            warm_src[key] = src
+            while len(warm_src) > 2000:
+                warm_src.popitem(last=False)
+        wait = request.args.get("wait", type=float)
+        if requested and wait and wait > 0 and job.status in ("queued", "downloading"):
+            # Answer "ready" in this response when the download is quick: saves the client a poll round trip.
+            job = jobs.wait(job.job_id, min(wait, settings.max_job_wait_seconds),
+                            until_streamable=request.args.get("progressive") == "1") or job
         body = {**track.as_dict(), **job_view(job), "personalization_status": ctx.personalization_status}
         response = jsonify(body)
         response.status_code = 200 if job.status == "ready" else 202
@@ -450,6 +536,60 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
     @app.post("/v1/audio/prepare")
     def prepare():
         return start(True)
+
+    @app.post("/v1/search")
+    def search():
+        """YT Music song hits for a query; optionally warms the first few (?warm=1..3)."""
+        throttle("http", settings.http_per_minute)
+        body = request.get_json(silent=True)
+        query = body.get("query") if isinstance(body, dict) else None
+        warm = body.get("warm", 0) if isinstance(body, dict) else 0
+        if not (isinstance(query, str) and query.strip()) or len(query) > 300 or set(body) - {"query", "warm"}:
+            raise ApiError(400, "invalid_request", "provide a query of at most 300 characters")
+        if isinstance(warm, bool) or not isinstance(warm, int) or not 0 <= warm <= 3:
+            raise ApiError(400, "invalid_request", "warm must be 0 to 3")
+        try:
+            tracks = music.search_songs(query.strip())
+        except MusicError as error:
+            raise ApiError(MUSIC_STATUS.get(error.code, 502), error.code, str(error), error.retryable) from None
+        warmed = 0
+        for track in tracks[:warm]:
+            key = AudioKey(track.video_id, AUDIO_POLICY)
+            if cache.lookup(key) is not None or jobs.has_active(key):
+                continue
+            try:
+                throttle("warmup", settings.warmup_per_minute)
+                submit(key, False)
+            except ApiError:
+                break  # over budget or queue full: the rest are warmed on demand
+            wlog.info('warm outcome=started src=search video=%s title=%r', track.video_id, track.title)
+            warmed += 1
+        return jsonify({"results": [t.as_dict() for t in tracks], "warmed": warmed})
+
+    @app.post("/v1/match")
+    def match():
+        """Resolve up to 10 Spotify tracks to YT Music videos in one call (no download is started)."""
+        throttle("http", settings.http_per_minute)
+        ctx = context()
+        body = request.get_json(silent=True)
+        items = body.get("tracks") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not 1 <= len(items) <= 10:
+            raise ApiError(400, "invalid_request", "tracks must be a list of 1 to 10 items")
+        selectors = []
+        for item in items:
+            if not isinstance(item, dict) or "video_id" in item:
+                raise ApiError(400, "invalid_request", "each track needs title and artist")
+            selectors.append(selector_from_dict(item))
+
+        def one(selector: TrackSelector) -> dict[str, Any]:
+            try:
+                return {"match": music.resolve(selector, ctx).as_dict()}
+            except MusicError as error:
+                return {"match": None, "error": error.code}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(one, selectors))
+        return jsonify({"matches": results})
 
     @app.get("/v1/jobs/<job_id>")
     def job_status(job_id: str):
@@ -465,6 +605,20 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
                 until_streamable=request.args.get('progressive')=='1') or job
         return jsonify(job_view(job))
 
+    @app.get("/v1/loudness")
+    def loudness_batch():
+        """Our measurements for up to 100 videos (?ids=a,b,c); videos not measured yet are left out.
+
+        Lets an app refresh the figures of songs it saved before the server had measured them.
+        """
+        throttle("poll", settings.poll_per_minute)
+        ids = [i for i in request.args.get("ids", "").split(",") if VIDEO_ID_RE.match(i)][:100]
+        loudness = getattr(jobs, "loudness", None)
+        found = loudness.get_many(ids) if loudness else {}
+        return jsonify({"loudness": {
+            vid: {"lufs": round(lufs, 2), **({"peak": round(peak, 2)} if peak is not None else {})}
+            for vid, (lufs, peak) in found.items()}})
+
     @app.route("/v1/audio/<video_id>", methods=["GET", "HEAD"])
     def audio(video_id: str):
         if not VIDEO_ID_RE.match(video_id):
@@ -479,6 +633,7 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
         if response is not None:
             consume_ready(key)
             return response
+        throttle_cold(key)
         job = observed_submit(key, time.time())
         if job.status == "ready":  # published between the lookup and submit
             if (response := serve(key, touch=True)) is not None:
@@ -568,6 +723,7 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
     # -- legacy /audio/ ------------------------------------------------
     @app.route("/audio/", methods=["GET", "HEAD"])
     def legacy_audio():
+        throttle("http", settings.http_per_minute)
         started_at = time.time()
         args = request.args
         meta: Track | None = None
@@ -614,6 +770,7 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
         if response is not None:
             consume_ready(key)
             return response
+        throttle_cold(key)
         job = observed_submit(key, started_at)
         job = jobs.wait(job.job_id, settings.legacy_wait_seconds) or job
         if job.status == "ready":

@@ -98,6 +98,9 @@ class Cache:
     def _pool(requested: bool) -> str:
         return "requested" if requested else "warmup"
 
+    def _is_long_item(self, size_bytes: int) -> bool:
+        return size_bytes > self.config.long_item_bytes
+
     def _pool_limit(self, pool: str) -> int:
         if pool == "requested":
             return self.config.requested_limit_bytes
@@ -370,6 +373,8 @@ class Cache:
             reservation = self.store.get_reservation(key)
             pool = "requested" if requested or (reservation and reservation["pool"] == "requested") else "warmup"
             size = int(source_info.st_size)
+            if pool == "requested" and self._is_long_item(size):
+                pool = "warmup"
             expires_at = None if pool == "requested" else now + self.config.warmup_ttl_seconds
             self._ensure_room(pool, size, exclude_key=key)
 
@@ -418,6 +423,9 @@ class Cache:
         key = AudioKey(str(row["video_id"]), str(row["policy"]))
         if row["pool"] == "requested":
             self.mark_used(key)
+            return self._entry_if_valid(key, now) or self._entry(row)  # type: ignore[return-value]
+        if self._is_long_item(int(row["size_bytes"])):
+            # Long items stay in warmup so a replay cannot evict the requested pool.
             return self._entry_if_valid(key, now) or self._entry(row)  # type: ignore[return-value]
         self._ensure_room("requested", int(row["size_bytes"]), exclude_key=key)
         with self.store.transaction() as connection:

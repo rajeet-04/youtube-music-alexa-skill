@@ -530,6 +530,8 @@ def sidecar():
             self.send_response(status)
             self.send_header("Content-Length", str(length if length is not None else len(body)))
             self.send_header("X-Duration-Seconds", "3")
+            if video == "fast-song":
+                self.send_header("X-Loudness-Lufs", "-8.19")
             self.end_headers()
             self.wfile.write(body)
 
@@ -567,6 +569,8 @@ def test_fast_path_serves_the_song_without_spawning_ytdlp(sidecar, cache):
     assert reservation.path.read_bytes() == b"fast-audio"
     assert commands == [] and retries == []
     assert seen == ["/audio/fast-song"]
+    assert extractor.loudness_of("fast-song") == -8.19
+    assert extractor.loudness_of("other-song") is None
 
 
 @pytest.mark.parametrize("route", [
@@ -626,3 +630,16 @@ def test_fast_path_writes_stream_copy_hints_for_progressive_output(sidecar, cach
     key = AudioKey("hinted", "public-m4a-v1")
     extractor.download(key, cache.reserve(key, requested=True), None)
     assert seen == [{"acodec": "mp4a.40.2", "abr": 128, "duration": 3.0}]
+
+
+def test_this_video_is_unavailable_is_terminal():
+    from jukes.extractor import _classify_stderr
+    assert _classify_stderr("ERROR: [youtube] abc: This video is unavailable") == "video_unavailable"
+
+
+@pytest.mark.parametrize("payload", [b"null", b"[]", b"", b"not json"])
+def test_public_probe_is_inconclusive_when_yt_dlp_cannot_read_the_video(payload):
+    # Age-restricted videos make yt-dlp print `null`; that used to crash the whole download.
+    extractor = Extractor(process_factory=lambda args, **kw: FakeProcess(args, payload=payload), media_probe=lambda path: {})
+    assert extractor._probe_public_audio(AudioKey("agerestrict", "p"), 5) is True
+

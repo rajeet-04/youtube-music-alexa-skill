@@ -19,6 +19,8 @@ if str(SERVER_DIR) not in sys.path:
 
 from jukes.admin import AdminConfig  # noqa: E402
 from jukes.app import create_app  # noqa: E402
+from jukes.music import Music, NoMatch, Track  # noqa: E402
+from jukes.store import Store  # noqa: E402
 from jukes.cache import Cache  # noqa: E402
 from jukes.config import CacheConfig  # noqa: E402
 from jukes.extractor import DownloadResult, Extractor  # noqa: E402
@@ -485,3 +487,52 @@ def test_admin_metrics_script_is_served_from_application_static_directory(env):
     response=env.client.get('/static/admin-metrics.js')
     assert response.status_code==200
     assert 'javascript' in response.content_type
+
+
+class FakeVerifier:
+    """Stands in for Music.verify_video: admin override tests never reach YouTube."""
+
+    def __init__(self, track=None, error=None):
+        self.track, self.error = track, error
+
+    def verify_video(self, video_id):
+        if self.error:
+            raise self.error
+        return self.track
+
+
+def test_override_writes_need_admin_session_and_csrf(env):
+    body = {"title": "Malang (Title Track)", "artist": "Ved Sharma", "video_id": "OLxTYmv2Iqc"}
+    assert env.client.post("/admin/overrides", json=body).status_code in (302, 401, 403)
+    login(env)
+    assert env.client.post("/admin/overrides", json=body).status_code == 403  # no CSRF header
+    assert env.cache.store.all_overrides() == []
+
+
+def test_admin_adds_lists_and_removes_a_song_override(env):
+    env.services.music = FakeVerifier(track=Track(video_id="OLxTYmv2Iqc", title="Malang (Title Track) (From \"Malang\")"))
+    login(env)
+    headers = {"X-CSRF-Token": csrf_of(env)}
+    body = {"title": "Malang (Title Track)", "artist": "Ved Sharma", "video_id": "OLxTYmv2Iqc"}
+    r = env.client.post("/admin/overrides", json=body, headers=headers)
+    assert r.status_code == 201, r.get_data(as_text=True)
+    key = Music.override_key(body["title"], body["artist"])
+    assert env.cache.store.get_override(key) == "OLxTYmv2Iqc"
+    listed = env.client.get("/admin/overrides").get_json()["overrides"]
+    assert [row["video_id"] for row in listed] == ["OLxTYmv2Iqc"]
+    r = env.client.delete("/admin/overrides", json={"title": body["title"], "artist": body["artist"]}, headers=headers)
+    assert r.get_json()["removed"] is True
+    assert env.cache.store.get_override(key) is None
+
+
+def test_admin_rejects_unverified_or_mismatched_videos(env):
+    login(env)
+    headers = {"X-CSRF-Token": csrf_of(env)}
+    body = {"title": "Malang (Title Track)", "artist": "Ved Sharma", "video_id": "OLxTYmv2Iqc"}
+    env.services.music = FakeVerifier(error=NoMatch("video not found"))
+    assert env.client.post("/admin/overrides", json=body, headers=headers).status_code == 422
+    env.services.music = FakeVerifier(track=Track(video_id="OLxTYmv2Iqc", title="Something Else"))
+    r = env.client.post("/admin/overrides", json=body, headers=headers)
+    assert r.status_code == 422 and r.get_json()["error"]["code"] == "title_mismatch"
+    assert env.cache.store.all_overrides() == []
+

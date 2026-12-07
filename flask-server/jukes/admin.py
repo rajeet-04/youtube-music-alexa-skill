@@ -23,6 +23,7 @@ from flask import Blueprint, Response, current_app, jsonify, make_response, redi
 from itsdangerous import BadSignature, URLSafeSerializer
 from werkzeug.security import check_password_hash
 
+from .music import VIDEO_ID_RE, Music, MusicError
 from .server_cookies import CookieFormatError, CookieValidationError, ServerCookies
 from .credentials import CredentialError, MissingCredentialKey
 from .resources import ResourceSampler
@@ -305,6 +306,49 @@ def make_admin(config: AdminConfig, services, cookies: ServerCookies | None,
         text = upload.read(MAX_UPLOAD + 1).decode("utf-8", "replace") if upload else request.form.get("text", "")
         return apply_cookies(text)
 
+    # -- song overrides: admin-only; clients never write these --------
+    @bp.get("/admin/overrides")
+    def list_overrides():
+        session, error = require_admin()
+        if error:
+            return error
+        return jsonify({"overrides": services.cache.store.all_overrides()})
+
+    @bp.post("/admin/overrides")
+    def put_override():
+        session, error = require_admin(csrf=True)
+        if error:
+            return error
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _error(400, "invalid_request", "expected a JSON object")
+        title, artist, video_id = (str(body.get(name) or "").strip() for name in ("title", "artist", "video_id"))
+        if not title or not artist or not VIDEO_ID_RE.match(video_id):
+            return _error(400, "invalid_request", "title, artist and an 11-character video_id are required")
+        try:
+            verified = services.music.verify_video(video_id)
+        except MusicError as error:
+            return _error(422, "unverified_video", str(error))
+        if Music.title_key(verified.title) != Music.title_key(title):
+            return _error(422, "title_mismatch", "the video title does not match the song title")
+        key = Music.override_key(title, artist)
+        services.cache.store.put_override(key, video_id, title, artist)
+        response = jsonify({"match_key": key, "video_id": video_id, "verified_title": verified.title})
+        response.status_code = 201
+        return response
+
+    @bp.delete("/admin/overrides")
+    def delete_override():
+        session, error = require_admin(csrf=True)
+        if error:
+            return error
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _error(400, "invalid_request", "expected a JSON object")
+        key = Music.override_key(str(body.get("title") or ""), str(body.get("artist") or ""))
+        removed = services.cache.store.delete_override(key)
+        return jsonify({"match_key": key, "removed": removed})
+
     @bp.post("/admin/cookies/refresh")
     def refresh_cookies_now():
         """Manual one-off refresh from the saved profile (runs in the background)."""
@@ -359,7 +403,7 @@ def make_admin(config: AdminConfig, services, cookies: ServerCookies | None,
                                "VALUES (?, ?, ?, ?)", (lease_id, session["sid"], now, now + config.lease_ttl))
         return jsonify({"lease_expires_at": now + config.lease_ttl, "login_path": "/youtube-login/vnc.html"})
 
-    def close_leases(sid: str | None = None) -> None:
+    def close_leases() -> None:
         with store.transaction() as connection:
             connection.execute("UPDATE jukes_browser_leases SET closed_at = ? WHERE closed_at IS NULL", (clock(),))
 

@@ -14,7 +14,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
@@ -25,6 +25,9 @@ _MODIFIER_TOKENS = {
     "cover", "covers", "karaoke", "remix", "remixes", "instrumental", "acoustic", "unplugged",
     "live", "lofi", "slowed", "reverb", "mashup", "megamix", "medley", "remake", "parody",
     "8d", "nightcore", "tribute", "reprise", "sped",
+    # Instrument renditions ("Flute Version: Haule Haule") are instrumentals by another name.
+    "flute", "piano", "guitar", "violin", "sitar", "sax", "saxophone", "tabla", "harmonium", "santoor",
+    "shehnai", "veena", "ukulele", "cello", "drum", "drums", "orchestral", "symphony", "ringtone", "bgm",
 }
 _PROMO_TOKENS = {"teaser", "trailer", "promo", "preview", "snippet", "announcement"}
 
@@ -74,6 +77,7 @@ class UserContext:
 
 
 ANONYMOUS = UserContext()
+KEEPALIVE_VIDEO_ID = "dQw4w9WgXcQ"
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,11 @@ class Track:
     album: str | None = None
     duration_ms: int | None = None
     artwork_url: str | None = None
+    # Exact title and artist, but the length is outside the usual tolerance (music videos carry intros).
+    length_relaxed: bool = False
+    # Exact title and length, but the credited artists differ from the request (often a composer
+    # was requested and the singer is credited). The app should verify before trusting it.
+    artist_relaxed: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +103,8 @@ class Track:
             "album": self.album,
             "duration_ms": self.duration_ms,
             "artwork_url": self.artwork_url,
+            **({"length_relaxed": True} if self.length_relaxed else {}),
+            **({"artist_relaxed": True} if self.artist_relaxed else {}),
         }
 
 
@@ -123,6 +134,16 @@ def _squash(text: str) -> str:
 
 
 def _artist_score(wanted: str, credited: tuple[str, ...]) -> float:
+    """0..1 agreement of any requested artist ("A, B") with the credits."""
+    return max(_one_artist_score(name, credited) for name in [wanted, *_requested_artists(wanted)])
+
+
+def _requested_artists(artist: str) -> list[str]:
+    """The app sends every credited artist as "A, B"; Bollywood lists the composer first."""
+    return [a.strip() for a in (artist or "").split(", ") if a.strip()]
+
+
+def _one_artist_score(wanted: str, credited: tuple[str, ...]) -> float:
     """0..1 artist agreement; "Lash Curry" equals the credit "Lashcurry" (spacing is not identity)."""
     flat = _squash(wanted)
     if not flat:
@@ -201,6 +222,10 @@ def _duration_ms(item: dict[str, Any]) -> int | None:
     return None
 
 
+# An intro/outro is seconds, not minutes: a 5:41 video is not a 4:32 song. Fixed cap, never a share of the length.
+LOOSE_LENGTH_MAX_MS = 30_000.0
+
+
 def duration_tolerance_ms(target_ms: int) -> float:
     return max(8_000.0, target_ms * 0.07)
 
@@ -228,8 +253,10 @@ class Music:
         cache_size: int = 5_000,
         cache_ttl: float = 600.0,
         negative_ttl: float = 300.0,
+        override_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._client_factory = client_factory
+        self._override_lookup = override_lookup
         self._clock = clock
         self._cache_size = cache_size
         self._cache_ttl = cache_ttl
@@ -238,6 +265,20 @@ class Music:
         self._negative: OrderedDict[tuple, tuple[float, type[MusicError], str]] = OrderedDict()
         self._inflight: dict[tuple, list] = {}  # key -> [lock, waiters]
         self._lock = threading.Lock()
+
+    def start_keepalive(self, interval: float) -> threading.Event:
+        """Keep the anonymous YouTube Music connection warm: a cold one costs ~3.5 s on the first tap."""
+        def loop() -> None:
+            while True:
+                try:
+                    self._client_factory(ANONYMOUS).get_watch_playlist(videoId=KEEPALIVE_VIDEO_ID, limit=1)
+                except Exception:  # noqa: BLE001 - best effort; real requests report their own errors
+                    pass
+                if stop.wait(interval):
+                    return
+        stop = threading.Event()
+        threading.Thread(target=loop, name="jukes-music-keepalive", daemon=True).start()
+        return stop
 
     # -- cache ---------------------------------------------------------
     def _cached(self, key: tuple) -> Track | None:
@@ -325,6 +366,37 @@ class Music:
         return seed
 
     # -- resolution ----------------------------------------------------
+    @staticmethod
+    def title_key(title: str) -> str:
+        """Normalised core title: the part of a title that identifies the song."""
+        return " ".join(_tokens(_core_title(title)))
+
+    @classmethod
+    def override_key(cls, title: str, artist: str) -> str:
+        """Key for an admin override: core title plus the main requested artist."""
+        main = (_requested_artists(artist) or [""])[0]
+        return f"{cls.title_key(title)}|{' '.join(_tokens(main))}"
+
+    def search_songs(self, query: str, limit: int = 8) -> list[Track]:
+        """YouTube Music song hits for a free-text query, best first (anonymous search, no ranking)."""
+        return [self._track(i) for i in self._search(None, query)[:limit]]
+
+    def verify_video(self, video_id: str) -> Track:
+        """Metadata for a video id, used before an admin override is stored (raises MusicError)."""
+        return self._by_video_id(self._client_factory(ANONYMOUS), video_id)
+
+    def _override_track(self, client: Any, selector: TrackSelector) -> Track | None:
+        """The admin-pinned video for this song, when it still resolves; None otherwise."""
+        if self._override_lookup is None or selector.video_id or not selector.title:
+            return None
+        video_id = self._override_lookup(self.override_key(selector.title, selector.artist or ""))
+        if not video_id:
+            return None
+        try:
+            return self._by_video_id(client, video_id)
+        except (NoMatch, UpstreamError):
+            return None
+
     def resolve(self, selector: TrackSelector, context: UserContext = ANONYMOUS) -> Track:
         key = (selector.cache_key, context.cache_key)
         if (track := self._cached(key)) is not None:
@@ -340,6 +412,9 @@ class Music:
                     return track
                 self._raise_if_known_miss(key)
                 client = self._client_factory(context)
+                if (pinned := self._override_track(client, selector)) is not None:
+                    self._store(key, pinned)
+                    return pinned
                 try:
                     if selector.video_id:
                         track = self._by_video_id(client, selector.video_id)
@@ -396,6 +471,9 @@ class Music:
         return self._track(item)
 
     def _search(self, client: Any, query: str, filter: str = "songs") -> list[dict[str, Any]]:
+        # Never search with the signed-in client: authenticated searches are written to the
+        # account's YouTube Music search history. Only radio uses the personalised client.
+        client = self._client_factory(ANONYMOUS)
         try:
             results = client.search(query, filter=filter, limit=8, ignore_spelling=True)
         except Exception as error:  # noqa: BLE001
@@ -433,45 +511,110 @@ class Music:
 
     def _by_title(self, client: Any, selector: TrackSelector) -> Track:
         title, artist = selector.title or "", selector.artist or ""
-        query = f"{_core_title(title)} {artist}".strip()
+        # Main artist only: every extra artist in the query pulls in their other songs.
+        query = f"{_core_title(title)} {(_requested_artists(artist) or [''])[0]}".strip()
+        songs = self._search(client, query)
+        miss: MusicError
         try:
-            return self._pick(self._search(client, query), selector, strict_artist=False)
+            return self._pick(songs, selector, strict_artist=False)
+        except (NoMatch, RejectedMatch) as error:
+            miss = error  # the more informative miss: songs existed but were the wrong version
+        # YT Music's search is not stable: the right song is sometimes missing from one result list.
+        # Ask once more, naming every artist, before falling back to videos.
+        names = _requested_artists(artist)
+        retry = f"{_core_title(title)} {' '.join(names[:3])}".strip()
+        try:
+            more = self._search(client, retry) if retry != query else []  # same query: nothing new to ask
+        except UpstreamError:
+            more = []
+        seen = {i.get("videoId") for i in songs}
+        extra = [i for i in more if i.get("videoId") not in seen]
+        if extra:
+            songs = songs + extra
+            try:
+                return self._pick(songs, selector, strict_artist=False)
+            except RejectedMatch as error:
+                miss = error
+            except NoMatch:
+                pass
+        # Some releases (e.g. artist-channel uploads) are YouTube videos, not "songs", so the
+        # songs filter never lists them. Same checks, but the artist must then be credited.
+        videos = self._search(client, query, "videos")
+        try:
+            return self._pick(videos, selector, strict_artist=True)
         except NoMatch:
-            # Some releases (e.g. artist-channel uploads) are YouTube videos, not "songs", so the
-            # songs filter never lists them. Same checks, but the artist must then be credited.
-            return self._pick(self._search(client, query, "videos"), selector, strict_artist=True)
+            pass
+        except RejectedMatch as error:
+            miss = error
+        # The requested artist is not credited (a composer was requested, the singer is credited):
+        # accept only an exact title with an in-tolerance length that no other song shares.
+        try:
+            return self._pick(songs, selector, strict_artist=False, any_artist=True)
+        except NoMatch:
+            pass
+        # Last: an upload that names the artist in its title instead of crediting it.
+        try:
+            return self._pick(videos, selector, strict_artist=True, title_credit=True)
+        except (NoMatch, RejectedMatch):
+            raise miss from None
 
-    def _pick(self, items: list[dict[str, Any]], selector: TrackSelector, *, strict_artist: bool) -> Track:
+    def _pick(self, items: list[dict[str, Any]], selector: TrackSelector, *, strict_artist: bool,
+              any_artist: bool = False, title_credit: bool = False) -> Track:
         title, artist = selector.title or "", selector.artist or ""
         if not items:
             raise NoMatch("no matching song")
         forms = [title] + ([core] if (core := _core_title(title)) != title else [])
         requested = set(_tokens(title)) | set(_tokens(artist))
-        ranked: list[tuple[float, float, int, Track]] = []
+        ranked: list[tuple[int, float, float, int, Track]] = []
         considered = 0
         for rank, item in enumerate(items):
             track = self._track(item)
             title_score = max(_score(form, track.title) for form in forms)
             artist_score = _artist_score(artist, track.artists) if artist else 1.0
-            if title_score < 0.8 or artist_score < (0.9 if strict_artist else 0.6):
+            if title_credit and artist and artist_score < 0.9:
+                artist_score = max(artist_score, *(_score(a, track.title) for a in _requested_artists(artist)))
+            if any_artist:
+                if title_score < 1.0 or not selector.duration_ms:
+                    continue
+            elif title_score < 0.8 or artist_score < (0.9 if strict_artist else 0.6):
                 continue  # a different song entirely: no match, not a rejection
             considered += 1
             tokens = set(_tokens(track.title)) | set(_tokens(" ".join(track.artists + ((track.album or ""),))))
             if (_MODIFIER_TOKENS & tokens) - requested or (_PROMO_TOKENS & tokens) - requested:
                 continue
-            gap = 0.0
-            if selector.duration_ms and track.duration_ms:
-                gap = abs(track.duration_ms - selector.duration_ms)
-                if gap > duration_tolerance_ms(selector.duration_ms):
-                    continue
-            elif strict_artist and selector.duration_ms:
-                continue  # an unlisted-length video cannot be verified
             # Precision keeps "Enchanted" from resolving to "Enchanted (Taylor's Version)".
             precision = max(_title_precision(form, track.title, track.artists) for form in forms)
-            ranked.append((-(title_score + artist_score + precision), gap, rank, track))
+            if any_artist and precision < 1.0:
+                continue
+            gap, loose = 0.0, 0
+            if selector.duration_ms and track.duration_ms:
+                gap = abs(track.duration_ms - selector.duration_ms)
+                # A fan upload that only names the artist in its title must agree to within 8 s.
+                limit = min(duration_tolerance_ms(selector.duration_ms), 8_000.0) if title_credit else duration_tolerance_ms(selector.duration_ms)
+                if gap > limit:
+                    # Music videos often carry an intro/outro the studio cut lacks. An exact title and
+                    # artist may still win with a wider gap, but never over an in-tolerance candidate.
+                    exact = title_score >= 1.0 and artist_score >= 0.9 and precision >= 1.0
+                    if any_artist or not (exact and gap <= LOOSE_LENGTH_MAX_MS):
+                        continue
+                    loose = 1
+            elif (strict_artist or any_artist) and selector.duration_ms:
+                continue  # an unlisted-length video cannot be verified
+            ranked.append((loose, -(title_score + artist_score + precision), gap, rank, track))
+        if any_artist:
+            ranked.sort(key=lambda r: r[2])  # nearest length first
+            # Several songs sharing the title only resolve when one is clearly the same recording
+            # (within 3 s) and the next is 5 s or more further away, or 3 s when the nearest is also
+            # the top search hit (the query names the requested artist); otherwise do not guess.
+            if not ranked or (len(ranked) > 1 and not (ranked[0][2] <= 3_000 and (
+                    ranked[1][2] - ranked[0][2] >= 5_000
+                    or (ranked[0][3] == min(r[3] for r in ranked) and ranked[1][2] - ranked[0][2] >= 3_000)))):
+                raise NoMatch("no matching song")
+            return replace(ranked[0][4], artist_relaxed=True)
         if not ranked:
             if considered:
                 raise RejectedMatch("candidates differ in version or duration")
             raise NoMatch("no matching song")
-        ranked.sort(key=lambda r: r[:3])
-        return ranked[0][3]
+        ranked.sort(key=lambda r: r[:4])
+        best = ranked[0]
+        return replace(best[4], length_relaxed=True) if best[0] else best[4]

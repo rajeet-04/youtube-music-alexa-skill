@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createResolver, relay, ResolveError } from './resolver.mjs';
+import { createResolver, loudnessOf, relay, ResolveError } from './resolver.mjs';
 
 const VIDEO = 'dQw4w9WgXcQ';
 const URL_BASE = 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=';
@@ -15,6 +15,7 @@ function fakeClient({ status = 'OK', length = 10, calls, url = () => URL_BASE + 
         calls.info.push([video, options.client]);
         return {
           playability_status: { status }, basic_info: { duration: 212 },
+          player_config: { audio_config: { loudness_db: 5.81, perceptual_loudness_db: -8.19 } },
           chooseFormat: () => ({ itag: 140, has_audio: true, has_video: false, content_length: String(length),
             decipher: async () => url() }),
         };
@@ -42,6 +43,7 @@ test('resolves with the YTMUSIC client, a video-bound token and coalesces concur
   assert.equal(new URL(a.url).searchParams.get('pot'), 'POT-' + VIDEO);
   assert.equal(a.length, 10);
   assert.equal(a.duration, 212);
+  assert.equal(a.lufs, -8.19);
   await resolver.resolve(VIDEO);
   assert.equal(c.info.length, 1, 'cached');
   await resolver.resolve(VIDEO, { refresh: true });
@@ -103,7 +105,7 @@ async function serve(handler) {
 function mediaResolver(length) {
   let n = 0;
   return { calls: () => n, resolve: async (video, { refresh } = {}) => {
-    n++; return { url: 'https://x.googlevideo.com/v?n=' + n + (refresh ? '&r=1' : ''), length, duration: 3 }; } };
+    n++; return { url: 'https://x.googlevideo.com/v?n=' + n + (refresh ? '&r=1' : ''), length, duration: 3, lufs: -8.194 }; } };
 }
 
 test('relay writes every range in order with bounded parallelism', async () => {
@@ -120,6 +122,7 @@ test('relay writes every range in order with bounded parallelism', async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-length'), '23');
   assert.equal(response.headers.get('x-duration-seconds'), '3');
+  assert.equal(response.headers.get('x-loudness-lufs'), '-8.19');
   assert.deepEqual(body, bytes);
   assert.deepEqual(up.seen.map(r => r[1]),
     ['bytes=0-4', 'bytes=5-9', 'bytes=10-14', 'bytes=15-19', 'bytes=20-22']);
@@ -160,3 +163,53 @@ function fakeRes() {
     on(e, f) { listeners[e] = f; }, off() {}, once() {},
     writeHead() { this.headersSent = true; }, write() { return true; }, end() { this.ended = true; } };
 }
+
+// A body that yields `blocks` pieces `gapMs` apart and honours the abort signal.
+function slowFetch(blocks, gapMs, length, signal0) {
+  return async (url, init) => {
+    const [, a, b] = /bytes=(\d+)-(\d+)/.exec(init.headers.Range);
+    let sent = 0;
+    const body = new ReadableStream({
+      async pull(controller) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, gapMs);
+          init.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+        });
+        if (sent >= blocks) return controller.close();
+        sent++;
+        controller.enqueue(new Uint8Array((Number(b) - Number(a) + 1) / blocks).fill(1));
+      } });
+    return new Response(body, { status: 206, headers: { 'content-range': `bytes ${a}-${b}/${length}` } });
+  };
+}
+
+test('a slow but moving range is not killed by the idle deadline', async () => {
+  const s = await serve(async (req, res) => {
+    await relay(req, res, VIDEO, { resolver: mediaResolver(8), fetchImpl: slowFetch(4, 40, 8), chunkBytes: 8,
+      chunkTimeoutMs: 100 });
+  });
+  const body = Buffer.from(await (await fetch(s.base)).arrayBuffer());
+  await s.close();
+  assert.equal(body.length, 8); // ~160 ms in total, more than the 100 ms idle limit
+});
+
+test('a stalled range is aborted after the idle deadline', async () => {
+  let failure;
+  const s = await serve(async (req, res) => {
+    try {
+      await relay(req, res, VIDEO, { resolver: mediaResolver(8), fetchImpl: slowFetch(4, 400, 8), chunkBytes: 8,
+        chunkTimeoutMs: 100 });
+    } catch (error) { failure = error; res.destroy(); }
+  });
+  await fetch(s.base).then(r => r.arrayBuffer()).catch(() => {});
+  await s.close();
+  assert.ok(failure, 'a stalled body must fail instead of hanging'); // server.mjs logs it as relay_failed
+});
+
+test('loudness prefers the absolute value and falls back to the -14 LUFS relative one', () => {
+  assert.equal(loudnessOf({ player_config: { audio_config: { perceptual_loudness_db: -8.19, loudness_db: 5.81 } } }, {}), -8.19);
+  assert.equal(loudnessOf({ player_config: { audio_config: {} } }, { loudness_db: 5.81 }), -14 + 5.81);
+  assert.equal(loudnessOf({ player_config: { audio_config: { loudness_db: -2 } } }, {}), -16);
+  assert.equal(loudnessOf({}, {}), null);
+  assert.equal(loudnessOf({ player_config: { audio_config: { perceptual_loudness_db: null } } }, { loudness_db: 0 }), -14);
+});

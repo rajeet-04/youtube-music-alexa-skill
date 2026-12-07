@@ -6,6 +6,7 @@ codes and stderr is discarded after classification.
 
 from __future__ import annotations
 
+import collections
 import io
 import json
 import logging
@@ -38,7 +39,7 @@ CLIENT_ORDER = ("tv_simply", "web_embedded", "default", "android_vr", "web", "tv
 # "fast" is the warm youtubei.js sidecar (ytresolver/): anonymous, ~0.5 s for a whole song.
 # It runs before yt-dlp when JUKES_FAST_RESOLVER_URL is set; any failure falls through.
 FAST_CLIENT = "fast"
-FAST_TIMEOUT_SECONDS = 20.0
+FAST_TIMEOUT_SECONDS = 40.0  # the sidecar itself aborts a stalled stream after 15 s idle
 COOKIELESS_CLIENTS = {"tv_simply", "web_embedded", "android_vr", "ios", FAST_CLIENT}
 FORMAT_SELECTOR = "140[vcodec=none]/bestaudio[ext=m4a][vcodec=none]/bestaudio[vcodec=none]"
 CHUNK_BYTES = 256 * 1024
@@ -132,7 +133,7 @@ def _classify_stderr(text: str) -> str:
     if "429" in lowered or "too many requests" in lowered or "rate limit" in lowered or "rate-limit" in lowered:
         return "rate_limited"
     if any(token in lowered for token in (
-        "private video", "video unavailable", "is not available", "has been removed",
+        "private video", "video unavailable", "video is unavailable", "is not available", "has been removed",
         "account associated", "been terminated", "members-only", "members only",
     )):
         return "video_unavailable"
@@ -176,6 +177,11 @@ class _FastSource:
             self.duration = float(self._response.headers.get("X-Duration-Seconds") or "")
         except ValueError:
             self.duration = None
+        try:
+            lufs = float(self._response.headers.get("X-Loudness-Lufs") or "")
+            self.lufs = lufs if -70.0 < lufs < 5.0 else None
+        except ValueError:
+            self.lufs = None
         self.received = 0
         self.returncode = None
         self.stdout = self
@@ -279,6 +285,34 @@ class Extractor:
         self.on_retry = None
         self.on_fast_fallback = None
         self.streams = None
+        # YouTube's loudness per video (LUFS), seen on fast-path downloads. In memory only: a hint
+        # the app uses on a song's first play; the app measures the song itself after that.
+        self._loudness: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+
+    def loudness_of(self, video_id: str) -> float | None:
+        with self._lock:
+            return self._loudness.get(video_id)
+
+    def _remember_loudness(self, video_id: str, lufs: float) -> None:
+        with self._lock:
+            self._loudness[video_id] = lufs
+            self._loudness.move_to_end(video_id)
+            while len(self._loudness) > 5000:
+                self._loudness.popitem(last=False)
+
+    def prewarm(self, video_id: str) -> None:
+        """Fire-and-forget: let the sidecar resolve now so the tap that follows skips ~1.5 s."""
+        if not self.fast_resolver_url or self._closing:
+            return
+        url = f"{self.fast_resolver_url.rstrip('/')}/resolve/{video_id}"
+
+        def call() -> None:
+            try:  # shortcut: one short thread per call, fine at warmup rates; use a pool if it grows
+                _FastSource._opener.open(urllib.request.Request(url, method="POST"), timeout=10).close()
+            except (OSError, ValueError):
+                pass  # warming is best effort; the real download resolves on its own
+
+        threading.Thread(target=call, daemon=True).start()
 
     # -- shared failure state ------------------------------------------
     def cooldown_remaining(self) -> float:
@@ -365,6 +399,8 @@ class Extractor:
             info = json.loads(raw or b"{}")
         except ValueError:
             return True  # inconclusive; extraction itself decides
+        if not isinstance(info, dict):
+            return True  # yt-dlp prints `null` when it cannot read the video (e.g. age-restricted)
         availability = info.get("availability")
         return not (info.get("is_private") or availability in {
             "private", "needs_auth", "premium_only", "subscriber_only"})
@@ -514,6 +550,8 @@ class Extractor:
             metadata_path.unlink(missing_ok=True)
         if client == FAST_CLIENT:
             process = self._spawn_fast(key, timeout)
+            if getattr(process, "lufs", None) is not None:
+                self._remember_loudness(key.video_id, process.lufs)
             if self.streams and process.duration:
                 # The sidecar always serves itag 140 (AAC LC, ~128 kb/s): the stream-copy case.
                 metadata_path.write_text(json.dumps({"acodec": "mp4a.40.2", "abr": 128, "duration": process.duration}))
