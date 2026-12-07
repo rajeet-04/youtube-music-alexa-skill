@@ -463,3 +463,50 @@ def test_eviction_candidate_scan_reads_lease_snapshot_once(cache, monkeypatch):
         assert pinned.video_id not in {row['video_id'] for row in eligible}
         assert len(eligible)==7
         assert len(reads)==1  # Query cost stays constant as cache entry count grows.
+
+
+def test_long_item_requested_lands_in_warmup_and_expires(config: CacheConfig, clock: FakeClock) -> None:
+    cache = Cache(replace(config, long_item_bytes=16), clock=clock.now)
+    key, path = make_audio(cache, "long-mix", 20)
+
+    entry = cache.complete(key, path, requested=True)
+
+    assert entry.pool == "warmup"
+    assert entry.expires_at == clock.now() + 7_200
+    assert cache.usage()["requested"] == 0
+
+
+def test_long_item_does_not_evict_requested_pool(config: CacheConfig, clock: FakeClock) -> None:
+    # Five 12-byte songs fill 60 of the 64 requested bytes. A 20-byte item admitted
+    # as requested would overflow the pool and evict the oldest song.
+    cache = Cache(replace(config, long_item_bytes=16), clock=clock.now)
+    short_keys = []
+    for index in range(5):
+        key, path = make_audio(cache, f"short-song-{index}", 12)
+        cache.complete(key, path, requested=True)
+        short_keys.append(key)
+    long_key, long_path = make_audio(cache, "long-mix", 20)
+
+    cache.complete(long_key, long_path, requested=True)
+
+    for key in short_keys:
+        assert cache.lookup(key) is not None
+        assert cache.lookup(key).pool == "requested"
+    assert cache.lookup(long_key).pool == "warmup"
+
+
+def test_replay_request_does_not_promote_long_item(config: CacheConfig, clock: FakeClock) -> None:
+    cache = Cache(replace(config, long_item_bytes=16), clock=clock.now)
+    key, path = make_audio(cache, "long-replay", 20)
+    cache.complete(key, path, requested=False)
+
+    reservation = cache.reserve(key, requested=True)
+
+    assert reservation.cached_entry is not None
+    assert reservation.cached_entry.pool == "warmup"
+    assert cache.usage()["requested"] == 0
+
+
+def test_long_item_threshold_must_be_positive(config: CacheConfig) -> None:
+    with pytest.raises(ValueError, match="long_item_bytes"):
+        replace(config, long_item_bytes=0)
