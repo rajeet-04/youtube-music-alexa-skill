@@ -222,6 +222,10 @@ def _duration_ms(item: dict[str, Any]) -> int | None:
     return None
 
 
+# An intro/outro is seconds, not minutes: a 5:41 video is not a 4:32 song. Fixed cap, never a share of the length.
+LOOSE_LENGTH_MAX_MS = 30_000.0
+
+
 def duration_tolerance_ms(target_ms: int) -> float:
     return max(8_000.0, target_ms * 0.07)
 
@@ -571,7 +575,7 @@ class Music:
                     # Music videos often carry an intro/outro the studio cut lacks. An exact title and
                     # artist may still win with a wider gap, but never over an in-tolerance candidate.
                     exact = title_score >= 1.0 and artist_score >= 0.9 and precision >= 1.0
-                    if any_artist or not (exact and gap <= max(30_000.0, selector.duration_ms * 0.25)):
+                    if any_artist or not (exact and gap <= LOOSE_LENGTH_MAX_MS):
                         continue
                     loose = 1
             elif (strict_artist or any_artist) and selector.duration_ms:

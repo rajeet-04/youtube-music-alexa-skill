@@ -250,3 +250,10 @@ def test_uncredited_artist_picks_the_recording_whose_length_is_clearly_closest()
     assert resolve(YT(songs=songs), "Haule Haule", "Salim–Sulaiman", 265_000).video_id == "aaaaaaaaaaa"
     with pytest.raises(NoMatch):  # 4:24 vs 4:15 around 4:20: neither is clearly the one
         resolve(YT(songs=songs), "Haule Haule", "Salim–Sulaiman", 260_000)
+
+
+def test_loose_length_never_admits_a_video_minutes_longer():
+    # Malang (Dhoom 3): Spotify 4:33, the YRF video is 5:41 (68 s over, inside the old 25% window).
+    yt = YT(songs=[], videos=[item("SxoTAvwCr4A", "Malang", ["Siddharth Mahadevan", "Shilpa Rao"], "5:41")])
+    with pytest.raises((NoMatch, RejectedMatch)):
+        resolve(yt, "Malang", "Pritam, Siddharth Mahadevan, Shilpa Rao", 273_000)
