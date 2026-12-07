@@ -249,8 +249,10 @@ class Music:
         cache_size: int = 5_000,
         cache_ttl: float = 600.0,
         negative_ttl: float = 300.0,
+        override_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._client_factory = client_factory
+        self._override_lookup = override_lookup
         self._clock = clock
         self._cache_size = cache_size
         self._cache_ttl = cache_ttl
@@ -360,6 +362,33 @@ class Music:
         return seed
 
     # -- resolution ----------------------------------------------------
+    @staticmethod
+    def title_key(title: str) -> str:
+        """Normalised core title: the part of a title that identifies the song."""
+        return " ".join(_tokens(_core_title(title)))
+
+    @classmethod
+    def override_key(cls, title: str, artist: str) -> str:
+        """Key for an admin override: core title plus the main requested artist."""
+        main = (_requested_artists(artist) or [""])[0]
+        return f"{cls.title_key(title)}|{' '.join(_tokens(main))}"
+
+    def verify_video(self, video_id: str) -> Track:
+        """Metadata for a video id, used before an admin override is stored (raises MusicError)."""
+        return self._by_video_id(self._client_factory(ANONYMOUS), video_id)
+
+    def _override_track(self, client: Any, selector: TrackSelector) -> Track | None:
+        """The admin-pinned video for this song, when it still resolves; None otherwise."""
+        if self._override_lookup is None or selector.video_id or not selector.title:
+            return None
+        video_id = self._override_lookup(self.override_key(selector.title, selector.artist or ""))
+        if not video_id:
+            return None
+        try:
+            return self._by_video_id(client, video_id)
+        except (NoMatch, UpstreamError):
+            return None
+
     def resolve(self, selector: TrackSelector, context: UserContext = ANONYMOUS) -> Track:
         key = (selector.cache_key, context.cache_key)
         if (track := self._cached(key)) is not None:
@@ -375,6 +404,9 @@ class Music:
                     return track
                 self._raise_if_known_miss(key)
                 client = self._client_factory(context)
+                if (pinned := self._override_track(client, selector)) is not None:
+                    self._store(key, pinned)
+                    return pinned
                 try:
                     if selector.video_id:
                         track = self._by_video_id(client, selector.video_id)

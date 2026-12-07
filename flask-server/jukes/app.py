@@ -45,6 +45,7 @@ def cache_config_from_env() -> CacheConfig:
         warmup_limit_bytes=_int_env("JUKES_WARMUP_CACHE_LIMIT_BYTES", defaults.warmup_limit_bytes),
         warmup_ttl_seconds=_int_env("JUKES_WARMUP_TTL_SECONDS", int(defaults.warmup_ttl_seconds)),
         min_free_disk_bytes=_int_env("JUKES_MIN_FREE_DISK_BYTES", defaults.min_free_disk_bytes),
+        long_item_bytes=_int_env("JUKES_LONG_ITEM_CACHE_BYTES", defaults.long_item_bytes),
     )
 
 
@@ -102,6 +103,8 @@ def build_services(config: CacheConfig | None = None) -> Services:
             # the ~1.3 s YouTube Music search for a day.
             cache_ttl=float(os.environ.get("JUKES_RESOLVE_CACHE_SECONDS", 86400)),
             negative_ttl=float(os.environ.get("JUKES_RESOLVE_MISS_SECONDS", 300)),
+            # Admin-pinned song-to-video pairs win over search (see /admin/overrides).
+            override_lookup=cache.store.get_override,
         ),
         identity=identity, credentials=credentials,
     )

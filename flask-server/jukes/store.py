@@ -1,6 +1,7 @@
 """Small SQLite boundary for the persistent JUKES cache state."""
 
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -43,6 +44,13 @@ class Store:
         with self.transaction() as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS jukes_overrides (
+                    match_key TEXT PRIMARY KEY,
+                    video_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS jukes_audio (
                     video_id TEXT NOT NULL,
                     policy TEXT NOT NULL,
@@ -134,6 +142,33 @@ class Store:
                 connection.execute(
                     "ALTER TABLE jukes_reservations ADD COLUMN owner_start TEXT NOT NULL DEFAULT ''"
                 )
+
+    # Admin-curated song-to-video pairs. Written only through the admin API, never by clients.
+    def get_override(self, match_key: str) -> str | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT video_id FROM jukes_overrides WHERE match_key = ?", (match_key,)
+            ).fetchone()
+        return str(row["video_id"]) if row else None
+
+    def put_override(self, match_key: str, video_id: str, title: str, artist: str) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO jukes_overrides(match_key, video_id, title, artist, updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(match_key) DO UPDATE SET video_id = excluded.video_id, title = excluded.title, "
+                "artist = excluded.artist, updated_at = excluded.updated_at",
+                (match_key, video_id, title, artist, time.time()),
+            )
+
+    def delete_override(self, match_key: str) -> bool:
+        with self.transaction() as connection:
+            cursor = connection.execute("DELETE FROM jukes_overrides WHERE match_key = ?", (match_key,))
+            return cursor.rowcount > 0
+
+    def all_overrides(self) -> list[dict[str, object]]:
+        with self.connection() as connection:
+            rows = connection.execute("SELECT * FROM jukes_overrides ORDER BY match_key").fetchall()
+        return [dict(row) for row in rows]
 
     def get_audio(self, key: AudioKey) -> dict[str, object] | None:
         with self.connection() as connection:
