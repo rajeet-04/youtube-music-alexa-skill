@@ -519,6 +519,24 @@ class Music:
             return self._pick(songs, selector, strict_artist=False)
         except (NoMatch, RejectedMatch) as error:
             miss = error  # the more informative miss: songs existed but were the wrong version
+        # YT Music's search is not stable: the right song is sometimes missing from one result list.
+        # Ask once more, naming every artist, before falling back to videos.
+        names = _requested_artists(artist)
+        retry = f"{_core_title(title)} {' '.join(names[:3])}".strip()
+        try:
+            more = self._search(client, retry) if retry != query else []  # same query: nothing new to ask
+        except UpstreamError:
+            more = []
+        seen = {i.get("videoId") for i in songs}
+        extra = [i for i in more if i.get("videoId") not in seen]
+        if extra:
+            songs = songs + extra
+            try:
+                return self._pick(songs, selector, strict_artist=False)
+            except RejectedMatch as error:
+                miss = error
+            except NoMatch:
+                pass
         # Some releases (e.g. artist-channel uploads) are YouTube videos, not "songs", so the
         # songs filter never lists them. Same checks, but the artist must then be credited.
         videos = self._search(client, query, "videos")
@@ -571,7 +589,9 @@ class Music:
             gap, loose = 0.0, 0
             if selector.duration_ms and track.duration_ms:
                 gap = abs(track.duration_ms - selector.duration_ms)
-                if gap > duration_tolerance_ms(selector.duration_ms):
+                # A fan upload that only names the artist in its title must agree to within 8 s.
+                limit = min(duration_tolerance_ms(selector.duration_ms), 8_000.0) if title_credit else duration_tolerance_ms(selector.duration_ms)
+                if gap > limit:
                     # Music videos often carry an intro/outro the studio cut lacks. An exact title and
                     # artist may still win with a wider gap, but never over an in-tolerance candidate.
                     exact = title_score >= 1.0 and artist_score >= 0.9 and precision >= 1.0

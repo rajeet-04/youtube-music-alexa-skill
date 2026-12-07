@@ -257,3 +257,24 @@ def test_loose_length_never_admits_a_video_minutes_longer():
     yt = YT(songs=[], videos=[item("SxoTAvwCr4A", "Malang", ["Siddharth Mahadevan", "Shilpa Rao"], "5:41")])
     with pytest.raises((NoMatch, RejectedMatch)):
         resolve(yt, "Malang", "Pritam, Siddharth Mahadevan, Shilpa Rao", 273_000)
+
+
+def test_title_credit_upload_must_match_length_within_8_seconds():
+    # Fan upload naming the artists in its title, 19 s over a 4:33 song: inside 7% but not a safe match.
+    fan = item("nN06XZlXyjI", "Malang- Pritam, Siddharth Mahadevan, Shilpa Rao- Dhoom 3", ["Some Channel"], "4:52")
+    with pytest.raises((NoMatch, RejectedMatch)):
+        resolve(YT(songs=[], videos=[fan]), "Malang", "Pritam", 273_000)
+
+
+def test_songs_search_is_retried_when_the_right_song_is_missing_from_the_first_list():
+    right = item("xdw5aWfg5-s", "Malang", ["Siddharth Mahadevan", "Shilpa Rao"], "4:37")
+
+    class Flaky(YT):
+        def search(self, query, filter=None, limit=None, ignore_spelling=False):
+            self.filters.append(filter)
+            if filter == "songs":
+                return [right] if "Siddharth" in query else []
+            return self.by_filter[filter]
+
+    track = resolve(Flaky(), "Malang", "Pritam, Siddharth Mahadevan, Shilpa Rao", 273_000)
+    assert track.video_id == "xdw5aWfg5-s"
