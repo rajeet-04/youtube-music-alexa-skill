@@ -7,6 +7,7 @@ import logging
 import logging.handlers
 import os
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 from dataclasses import dataclass
@@ -238,7 +239,9 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
         return music.context(inst.installation_id, status)
 
     def selector_from_body() -> TrackSelector:
-        body = request.get_json(silent=True)
+        return selector_from_dict(request.get_json(silent=True))
+
+    def selector_from_dict(body: Any) -> TrackSelector:
         if not isinstance(body, dict):
             raise ApiError(400, "invalid_request", "expected a JSON object")
         unknown = set(body) - {"video_id", "title", "artist", "duration_ms"}
@@ -533,6 +536,60 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
     @app.post("/v1/audio/prepare")
     def prepare():
         return start(True)
+
+    @app.post("/v1/search")
+    def search():
+        """YT Music song hits for a query; optionally warms the first few (?warm=1..3)."""
+        throttle("http", settings.http_per_minute)
+        body = request.get_json(silent=True)
+        query = body.get("query") if isinstance(body, dict) else None
+        warm = body.get("warm", 0) if isinstance(body, dict) else 0
+        if not (isinstance(query, str) and query.strip()) or len(query) > 300 or set(body) - {"query", "warm"}:
+            raise ApiError(400, "invalid_request", "provide a query of at most 300 characters")
+        if isinstance(warm, bool) or not isinstance(warm, int) or not 0 <= warm <= 3:
+            raise ApiError(400, "invalid_request", "warm must be 0 to 3")
+        try:
+            tracks = music.search_songs(query.strip())
+        except MusicError as error:
+            raise ApiError(MUSIC_STATUS.get(error.code, 502), error.code, str(error), error.retryable) from None
+        warmed = 0
+        for track in tracks[:warm]:
+            key = AudioKey(track.video_id, AUDIO_POLICY)
+            if cache.lookup(key) is not None or jobs.has_active(key):
+                continue
+            try:
+                throttle("warmup", settings.warmup_per_minute)
+                submit(key, False)
+            except ApiError:
+                break  # over budget or queue full: the rest are warmed on demand
+            wlog.info('warm outcome=started src=search video=%s title=%r', track.video_id, track.title)
+            warmed += 1
+        return jsonify({"results": [t.as_dict() for t in tracks], "warmed": warmed})
+
+    @app.post("/v1/match")
+    def match():
+        """Resolve up to 10 Spotify tracks to YT Music videos in one call (no download is started)."""
+        throttle("http", settings.http_per_minute)
+        ctx = context()
+        body = request.get_json(silent=True)
+        items = body.get("tracks") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not 1 <= len(items) <= 10:
+            raise ApiError(400, "invalid_request", "tracks must be a list of 1 to 10 items")
+        selectors = []
+        for item in items:
+            if not isinstance(item, dict) or "video_id" in item:
+                raise ApiError(400, "invalid_request", "each track needs title and artist")
+            selectors.append(selector_from_dict(item))
+
+        def one(selector: TrackSelector) -> dict[str, Any]:
+            try:
+                return {"match": music.resolve(selector, ctx).as_dict()}
+            except MusicError as error:
+                return {"match": None, "error": error.code}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(one, selectors))
+        return jsonify({"matches": results})
 
     @app.get("/v1/jobs/<job_id>")
     def job_status(job_id: str):

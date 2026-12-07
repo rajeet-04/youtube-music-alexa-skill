@@ -373,6 +373,10 @@ class Music:
         main = (_requested_artists(artist) or [""])[0]
         return f"{cls.title_key(title)}|{' '.join(_tokens(main))}"
 
+    def search_songs(self, query: str, limit: int = 8) -> list[Track]:
+        """YouTube Music song hits for a free-text query, best first (anonymous search, no ranking)."""
+        return [self._track(i) for i in self._search(None, query)[:limit]]
+
     def verify_video(self, video_id: str) -> Track:
         """Metadata for a video id, used before an admin override is stored (raises MusicError)."""
         return self._by_video_id(self._client_factory(ANONYMOUS), video_id)
