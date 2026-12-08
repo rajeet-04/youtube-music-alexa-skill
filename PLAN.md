@@ -99,7 +99,7 @@ These are concrete, configurable engineering defaults, not new product requireme
   dispatch priority; do not kill running speculative work to free a worker.
 - Start legacy wait at 25 seconds, configurable; validate actual Android playback
   timeouts before calling it compatible. Pending job continues after HTTP timeout.
-- Start new-work rates at 30 warmups/minute and 60 requested jobs/minute per trusted
+- Start new-work rates at 60 warmups/minute and 60 requested jobs/minute per trusted
   client IP. Polling has a separate 120/minute budget; issuance 5/minute per IP.
   Duplicate hits still count against cheap HTTP admission, but not new-job quota.
 - Automatic installation token issuance is needed only for personalisation. Store

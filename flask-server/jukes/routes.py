@@ -79,7 +79,7 @@ class Settings:
     legacy_wait_seconds: float = 25.0
     public_base_url: str = ""
     trusted_proxies: tuple = ()
-    warmup_per_minute: int = 30
+    warmup_per_minute: int = 60
     requested_per_minute: int = 60
     poll_per_minute: int = 120
     max_job_wait_seconds: float = 10.0

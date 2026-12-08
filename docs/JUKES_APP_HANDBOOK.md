@@ -53,7 +53,7 @@ tap play      -> POST /v1/audio/prepare[?progressive=1]
 | Playback protocol | Completed file by default; HLS early playback requires `?progressive=1` on prepare and job polling, plus `JUKES_PROGRESSIVE=1` server-side. |
 | Android HLS dependency | Include the Media3 HLS module, `androidx.media3:media3-exoplayer-hls`, with the same version as the rest of Media3. |
 
-Server limits to design around: 30 warmups/min, 60 new prepares/min, 120 polls/min
+Server limits to design around: 60 warmups/min, 60 new prepares/min, 120 polls/min
 per client IP; token issuance 5/min. Duplicate requests for a track that is already
 downloading/cached do not use the "new work" quota.
 
@@ -318,7 +318,7 @@ file. When `stream_url` is unavailable, continue polling until `ready` and play
 | Do | Don't |
 |---|---|
 | Debounce search (≥400 ms), warm the **single** likeliest result | Warm every search row |
-| Warm the *next* track in a queue shortly before it is needed | Warm entire playlists at once (30/min limit, 1 GB pool) |
+| Warm the *next* track in a queue shortly before it is needed | Warm entire playlists at once (60/min limit, 1 GB pool) |
 | Ignore warmup failures and 429s silently | Show errors to the user for a warmup |
 | Still call `prepare` on tap (promotes the warmup) | Assume a warmup means "ready" |
 
