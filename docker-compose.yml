@@ -63,6 +63,9 @@ services:
       driver: json-file
       options: {max-size: "20m", max-file: "3"}
     network_mode: "container:${VPN_CONTAINER_NAME:-gluetun}"
+    init: true
+    mem_limit: 1200m
+    memswap_limit: 1200m
     environment:
       YT_BROWSER_CONTROL_TOKEN: ${YT_BROWSER_CONTROL_TOKEN:?set YT_BROWSER_CONTROL_TOKEN in private .env}
       YT_BROWSER_CAPTURE_TIMEOUT: ${YT_BROWSER_CAPTURE_TIMEOUT:-120}
