@@ -22,6 +22,17 @@ export const HTTP_STATUS = {
   unsupported_format: 422, busy: 503,
 };
 
+// A video with several audio tracks lists one itag 140 per track, and youtubei.js returns
+// the first, which can be a dub, an auto-dub or a DRC (dynamic range) copy. Pick the original.
+export function originalAudio(info) {
+  const tracks = (info.streaming_data?.adaptive_formats || []).filter(f =>
+    f.itag === ITAG && f.has_audio && !f.has_video);
+  if (tracks.length < 2) return info.chooseFormat({ itag: ITAG, type: 'audio', format: 'mp4' });
+  return tracks.find(f => f.is_original && !f.is_drc) ||
+    tracks.find(f => !f.is_dubbed && !f.is_auto_dubbed && !f.is_descriptive && !f.is_secondary && !f.is_drc) ||
+    tracks.find(f => f.audio_track?.audio_is_default) || tracks[0];
+}
+
 export function createResolver({ createClient, mintPot, now = Date.now,
   sessionMaxAgeMs = 6 * 3600_000, capacity = 256 } = {}) {
   let session, sessionAt = 0, cache = new Map(), pending = new Map(), lastPlayerReset = -Infinity;
@@ -48,7 +59,7 @@ export function createResolver({ createClient, mintPot, now = Date.now,
     if (status === 'LOGIN_REQUIRED') throw new ResolveError('authentication_required');
     if (status === 'UNPLAYABLE' || status === 'ERROR') throw new ResolveError('track_unavailable');
     let format;
-    try { format = info.chooseFormat({ itag: ITAG, type: 'audio', format: 'mp4' }); }
+    try { format = originalAudio(info); }
     catch { throw new ResolveError('unsupported_format'); }
     const length = Number(format.content_length);
     if (format.itag !== ITAG || format.has_video || !format.has_audio ||

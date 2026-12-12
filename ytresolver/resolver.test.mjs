@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createResolver, loudnessOf, relay, ResolveError } from './resolver.mjs';
+import { createResolver, loudnessOf, originalAudio, relay, ResolveError } from './resolver.mjs';
 
 const VIDEO = 'dQw4w9WgXcQ';
 const URL_BASE = 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=';
@@ -212,4 +212,14 @@ test('loudness prefers the absolute value and falls back to the -14 LUFS relativ
   assert.equal(loudnessOf({ player_config: { audio_config: { loudness_db: -2 } } }, {}), -16);
   assert.equal(loudnessOf({}, {}), null);
   assert.equal(loudnessOf({ player_config: { audio_config: { perceptual_loudness_db: null } } }, { loudness_db: 0 }), -14);
+});
+
+test('picks the original audio track over dubs and DRC copies', () => {
+  const track = (name, extra) => ({ name, itag: 140, has_audio: true, has_video: false, ...extra });
+  const info = formats => ({ streaming_data: { adaptive_formats: formats }, chooseFormat: () => 'first' });
+  assert.equal(originalAudio(info([track('dub', { is_dubbed: true }), track('drc', { is_original: true, is_drc: true }),
+    track('orig', { is_original: true })])).name, 'orig');
+  assert.equal(originalAudio(info([track('auto', { is_auto_dubbed: true }), track('plain', {})])).name, 'plain');
+  assert.equal(originalAudio(info([track('a', { is_dubbed: true }), track('b', { is_dubbed: true, audio_track: { audio_is_default: true } })])).name, 'b');
+  assert.equal(originalAudio(info([track('only', {}), { itag: 251, has_audio: true }])), 'first', 'single track: youtubei.js choice');
 });
