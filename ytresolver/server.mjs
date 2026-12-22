@@ -71,6 +71,7 @@ async function audio(req, res, video) {
   } catch (error) {
     const code = error instanceof ResolveError ? error.code : 'relay_failed';
     entry.code = code;
+    if (error instanceof ResolveError && error.upstreamStatus) entry.upstream_status = error.upstreamStatus;
     if (code === 'relay_failed') // scrub anything URL-shaped: signed URLs carry the token
       entry.detail = `${error.name}: ${error.message}`.replace(/https?:\/\/\S+/g, '<url>').slice(0, 200);
     totals.failed++;

@@ -20,7 +20,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 320m
+    mem_limit: 448m
     pids_limit: 64
     logging:
       driver: json-file
