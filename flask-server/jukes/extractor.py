@@ -259,8 +259,10 @@ class Extractor:
         fast_resolver_url: str | None = None,
     ) -> None:
         self._popen = process_factory
-        self.fast_resolver_url = (fast_resolver_url if fast_resolver_url is not None
-                                  else os.environ.get("JUKES_FAST_RESOLVER_URL", "")).strip() or None
+        configured = (fast_resolver_url if fast_resolver_url is not None
+                      else os.environ.get("JUKES_FAST_RESOLVER_URL", ""))
+        # Comma-separated resolvers, each behind its own VPN exit. The one that last worked leads.
+        self._fast_urls = [url.strip() for url in configured.split(",") if url.strip()]
         if process_factory is subprocess.Popen and os.environ.get('JUKES_EXTRACTOR_FORKSERVER') == '1':
             from .fork_download import ForkDownload, warm
             warm()
@@ -299,6 +301,17 @@ class Extractor:
             self._loudness.move_to_end(video_id)
             while len(self._loudness) > 5000:
                 self._loudness.popitem(last=False)
+
+    @property
+    def fast_resolver_url(self) -> str | None:
+        """The resolver tried first."""
+        with self._lock:
+            return self._fast_urls[0] if self._fast_urls else None
+
+    def _prefer_resolver(self, url: str) -> None:
+        with self._lock:
+            self._fast_urls.remove(url)
+            self._fast_urls.insert(0, url)
 
     def prewarm(self, video_id: str) -> None:
         """Fire-and-forget: let the sidecar resolve now so the tap that follows skips ~1.5 s."""
@@ -417,10 +430,10 @@ class Extractor:
             self._processes.add(process)
         return process
 
-    def _spawn_fast(self, key: AudioKey, timeout: float) -> _FastSource:
+    def _spawn_fast(self, url: str, key: AudioKey, timeout: float) -> _FastSource:
         if self._closing:
             raise ExtractionError("extraction_failed")
-        process = _FastSource(self.fast_resolver_url, key.video_id, min(timeout, 15.0))
+        process = _FastSource(url, key.video_id, min(timeout, 15.0))
         with self._lock:
             self._processes.add(process)
         return process
@@ -465,7 +478,7 @@ class Extractor:
         cookie_path = None
         last_code = "extraction_failed"
         suspect = False
-        clients = ((FAST_CLIENT,) if self.fast_resolver_url else ()) + client_order()
+        clients = ((FAST_CLIENT,) if self._fast_urls else ()) + client_order()
         ytdlp_attempts = 0
         try:
             for client in clients:
@@ -474,16 +487,26 @@ class Extractor:
                     last_code = "extraction_timeout"
                     break
                 if client == FAST_CLIENT:
-                    try:
-                        return self._attempt(key, destination, client, None, min(remaining, FAST_TIMEOUT_SECONDS))
-                    except ExtractionError as error:
-                        if self.streams and self.streams.published(key):
-                            raise  # Never restart a generation after its bytes were published.
-                        # Never terminal and never a cooldown: yt-dlp decides those.
-                        log.warning("fast resolver attempt failed: %s; falling back to yt-dlp", error.code)
-                        if self.on_fast_fallback is not None:
-                            self.on_fast_fallback()
-                        continue
+                    with self._lock:
+                        urls = tuple(self._fast_urls)
+                    for url in urls:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            result = self._attempt(key, destination, client, None,
+                                                   min(remaining, FAST_TIMEOUT_SECONDS), fast_url=url)
+                        except ExtractionError as error:
+                            if self.streams and self.streams.published(key):
+                                raise  # Never restart a generation after its bytes were published.
+                            # Never terminal and never a cooldown: yt-dlp decides those.
+                            log.warning("fast resolver %s failed: %s", url, error.code)
+                        else:
+                            self._prefer_resolver(url)
+                            return result
+                    if self.on_fast_fallback is not None:
+                        self.on_fast_fallback()
+                    continue
                 # Only an attempt with the server's cookies could reach non-public audio, so the
                 # public-audio probe (a full metadata extraction, ~3 s) runs just before the first
                 # such attempt. Anonymous clients go first and usually succeed without it.
@@ -539,7 +562,7 @@ class Extractor:
             raise
         return path
 
-    def _attempt(self, key, destination, client, cookie_path, timeout) -> DownloadResult:
+    def _attempt(self, key, destination, client, cookie_path, timeout, fast_url=None) -> DownloadResult:
         attempt_started=time.monotonic()
         first_byte_seconds=None
         cache_write_seconds=stream_write_seconds=0.0
@@ -549,7 +572,7 @@ class Extractor:
         if self.streams:
             metadata_path.unlink(missing_ok=True)
         if client == FAST_CLIENT:
-            process = self._spawn_fast(key, timeout)
+            process = self._spawn_fast(fast_url, key, timeout)
             if getattr(process, "lufs", None) is not None:
                 self._remember_loudness(key.video_id, process.lufs)
             if self.streams and process.duration:

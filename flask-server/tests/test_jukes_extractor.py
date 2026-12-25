@@ -603,6 +603,37 @@ def test_unreachable_sidecar_falls_back(cache):
     assert extractor.download(key, cache.reserve(key, requested=True), None).client == "tv_simply"
 
 
+BLOCKED = "http://127.0.0.1:9"  # nothing listens here, like a resolver mid-restart
+
+
+def test_second_resolver_serves_when_the_first_fails_and_is_then_tried_first(sidecar, cache):
+    base, routes, seen = sidecar
+    routes["one"] = routes["two"] = (200, b"fast-audio", None)
+    commands, fallbacks = [], []
+    extractor = _fast_extractor(f"{BLOCKED}, {base}", commands)
+    extractor.on_fast_fallback = lambda: fallbacks.append(1)
+    assert extractor.fast_resolver_url == BLOCKED
+
+    for video in ("one", "two"):
+        key = AudioKey(video, "public-m4a-v1")
+        assert extractor.download(key, cache.reserve(key, requested=True), None).client == "fast"
+        assert extractor.fast_resolver_url == base  # the one that worked leads from now on
+
+    assert commands == [] and fallbacks == []
+
+
+def test_ytdlp_runs_only_after_every_resolver_failed(sidecar, cache):
+    base, routes, seen = sidecar
+    routes["none"] = (502, b'{"error":"upstream_error"}', None)
+    commands, fallbacks = [], []
+    extractor = _fast_extractor(f"{base},{base}/", commands)
+    extractor.on_fast_fallback = lambda: fallbacks.append(1)
+    key = AudioKey("none", "public-m4a-v1")
+
+    assert extractor.download(key, cache.reserve(key, requested=True), None).client == "tv_simply"
+    assert seen == ["/audio/none", "/audio/none"] and fallbacks == [1]
+
+
 def test_fast_path_is_off_without_configuration(monkeypatch, cache):
     monkeypatch.delenv("JUKES_FAST_RESOLVER_URL", raising=False)
     commands = []

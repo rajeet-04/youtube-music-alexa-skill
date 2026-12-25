@@ -38,3 +38,6 @@ vpn/.generated/*
 .superpowers/
 .env.bak-*
 vpn/.generated/*.in-mum-custom
+
+# Per-resolver WireGuard keys
+resolver-*.env

@@ -1,0 +1,73 @@
+# Two independent resolver stacks, each on its own VPN exit, so one can be restarted while the
+# other serves. ytmusic keeps its own "gluetun" and is never restarted by a rotation.
+# Add after docker-compose.fast.yml. Needs resolver-a.env and resolver-b.env (not committed), each
+# with WIREGUARD_PRIVATE_KEY and WIREGUARD_ADDRESSES from its own Surfshark key.
+x-gluetun: &gluetun
+  image: qmcgaw/gluetun:v3.41.3
+  restart: unless-stopped
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  networks: [web]
+  environment:
+    VPN_SERVICE_PROVIDER: surfshark
+    VPN_TYPE: wireguard
+    SERVER_COUNTRIES: Singapore
+    FIREWALL_INPUT_PORTS: "4417"
+  mem_limit: 128m
+  logging: &logging
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+x-bgutil: &bgutil
+  image: brainicism/bgutil-ytdlp-pot-provider:1.3.1
+  restart: unless-stopped
+  mem_limit: 500m
+  logging: *logging
+
+x-resolver: &resolver
+  image: jukes-ytresolver:latest
+  restart: unless-stopped
+  environment:
+    HOST: 0.0.0.0  # reachable through the gateway port below
+    BGUTIL_URL: http://127.0.0.1:4416
+    YTRESOLVER_MAX_ACTIVE: "10"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 448m
+  pids_limit: 64
+  logging: *logging
+
+services:
+  gluetun-a:
+    <<: *gluetun
+    container_name: gluetun-a
+    env_file: [resolver-a.env]
+    ports: ["${WEB_GATEWAY:-172.18.0.1}:4418:4417"]  # Docker bridge only, not public
+  bgutil-a:
+    <<: *bgutil
+    container_name: bgutil-a
+    network_mode: "service:gluetun-a"
+  ytresolver-a:
+    <<: *resolver
+    container_name: ytresolver-a
+    network_mode: "service:gluetun-a"
+
+  gluetun-b:
+    <<: *gluetun
+    container_name: gluetun-b
+    env_file: [resolver-b.env]
+    ports: ["${WEB_GATEWAY:-172.18.0.1}:4419:4417"]
+  bgutil-b:
+    <<: *bgutil
+    container_name: bgutil-b
+    network_mode: "service:gluetun-b"
+  ytresolver-b:
+    <<: *resolver
+    container_name: ytresolver-b
+    network_mode: "service:gluetun-b"
+
+  ytmusic:
+    environment:
+      # The last one is the original resolver on ytmusic's own exit, kept as a third chance.
+      JUKES_FAST_RESOLVER_URL: http://${WEB_GATEWAY:-172.18.0.1}:4418,http://${WEB_GATEWAY:-172.18.0.1}:4419,http://127.0.0.1:4417
