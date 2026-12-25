@@ -2,17 +2,17 @@
 # other serves. ytmusic keeps its own "gluetun" and is never restarted by a rotation.
 # Add after docker-compose.fast.yml. Needs resolver-a.env and resolver-b.env (not committed), each
 # with WIREGUARD_PRIVATE_KEY and WIREGUARD_ADDRESSES from its own Surfshark key.
+x-vpn: &vpn
+  VPN_SERVICE_PROVIDER: surfshark
+  VPN_TYPE: wireguard
+  FIREWALL_INPUT_PORTS: "4417"
+
 x-gluetun: &gluetun
   image: qmcgaw/gluetun:v3.41.3
   restart: unless-stopped
   cap_add: [NET_ADMIN]
   devices: ["/dev/net/tun:/dev/net/tun"]
   networks: [web]
-  environment:
-    VPN_SERVICE_PROVIDER: surfshark
-    VPN_TYPE: wireguard
-    SERVER_COUNTRIES: Singapore
-    FIREWALL_INPUT_PORTS: "4417"
   mem_limit: 128m
   logging: &logging
     driver: json-file
@@ -43,6 +43,7 @@ services:
     <<: *gluetun
     container_name: gluetun-a
     env_file: [resolver-a.env]
+    environment: {<<: *vpn, SERVER_HOSTNAMES: in-del.prod.surfshark.com}
     ports: ["${WEB_GATEWAY:-172.18.0.1}:4418:4417"]  # Docker bridge only, not public
   bgutil-a:
     <<: *bgutil
@@ -57,6 +58,7 @@ services:
     <<: *gluetun
     container_name: gluetun-b
     env_file: [resolver-b.env]
+    environment: {<<: *vpn, SERVER_HOSTNAMES: in-mum.prod.surfshark.com}
     ports: ["${WEB_GATEWAY:-172.18.0.1}:4419:4417"]
   bgutil-b:
     <<: *bgutil
