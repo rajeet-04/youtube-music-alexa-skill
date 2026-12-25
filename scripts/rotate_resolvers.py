@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 
 GATEWAY = os.environ.get("WEB_GATEWAY", "172.18.0.1")
 SLOTS = {"a": 4418, "b": 4419}
-# Short videos keep a probe to a few hundred KB; two, so one removed video is not a "block".
-PROBES = ("jNQXAC9IVRw", "dQw4w9WgXcQ")
+# Ordinary songs: a heavily played video can be served from an exit that refuses the rest.
+# Two, so one removed video is not read as a block.
+PROBES = ("RV2-eMpxfAs", "Z7crg7Ut6-Y")
 ROUNDS = 3              # exits to try per run
 BACKOFF = 3600          # after every round failed, leave that slot alone this long
 
