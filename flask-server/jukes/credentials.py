@@ -273,6 +273,22 @@ class Credentials:
             generation=generation,
         )
 
+    def verified_status(self, installation_id: str) -> ConnectionStatus:
+        """Probe outside the DB transaction. Never erase a session on a failed check."""
+        bundle = self.lookup(installation_id)
+        if bundle is None:
+            return self.status(installation_id)
+        try:
+            self._validate_account({"cookie": bundle.cookie, "account_index": bundle.account_index})
+        except CredentialValidationError as error:
+            if error.retryable:
+                raise
+            current = self.status(installation_id)
+            if current.credential_generation != bundle.generation:
+                return current
+            return ConnectionStatus(False, bundle.generation)
+        return self.status(installation_id)
+
     def status(self, installation_id: str) -> ConnectionStatus:
         now = float(self._clock())
         with self.store.transaction() as connection:

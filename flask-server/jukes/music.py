@@ -300,6 +300,17 @@ class Music:
                 self._cache.popitem(last=False)
 
     # -- personalisation -----------------------------------------------
+    def invalidate_installation(self, installation_id: str) -> None:
+        invalidate = getattr(self._client_factory, "invalidate", None)
+        if invalidate is not None:
+            invalidate(installation_id)
+        with self._lock:
+            for cache in (self._cache, self._negative):
+                for key in list(cache):
+                    if isinstance(key[1], tuple) and key[1][0] == installation_id:
+                        del cache[key]
+
+
     @staticmethod
     def context(installation_id: str | None, status: Any = None) -> UserContext:
         """UserContext for an installation; ``status`` is a ``ConnectionStatus``."""

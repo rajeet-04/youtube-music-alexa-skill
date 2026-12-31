@@ -679,24 +679,36 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
             raise ApiError(422, "session_rejected", "YouTube session was not accepted") from None
         except InstallationNotFound:
             raise ApiError(401, "invalid_token", "invalid installation token") from None
+        music.invalidate_installation(inst.installation_id)
         return jsonify(connection_view(status))
 
     @app.get("/v1/me/youtube")
     def youtube_status():
         throttle("poll", settings.poll_per_minute)
         inst = installation()
-        return jsonify(connection_view(services.credentials.status(inst.installation_id)))
+        if request.args.get("verify") != "1":
+            return jsonify(connection_view(services.credentials.status(inst.installation_id)))
+        wait = limiter.check("youtube_verify", inst.installation_id, 1, window=300)
+        if wait:
+            raise ApiError(429, "rate_limited", "try again later", True, str(wait))
+        try:
+            status = services.credentials.verified_status(inst.installation_id)
+        except (CredentialValidationError, CredentialDecryptionError, MissingCredentialKey):
+            raise ApiError(503, "personalization_unavailable", "account check unavailable", True) from None
+        return jsonify(connection_view(status))
 
     @app.delete("/v1/me/youtube")
     def disconnect_youtube():
         inst = installation()
         services.credentials.delete(inst.installation_id)
+        music.invalidate_installation(inst.installation_id)
         return Response(status=204)
 
     @app.delete("/v1/me")
     def delete_me():
         inst = installation()
         services.credentials.delete(inst.installation_id)
+        music.invalidate_installation(inst.installation_id)
         services.identity.revoke(inst.installation_id)
         return Response(status=204)
 

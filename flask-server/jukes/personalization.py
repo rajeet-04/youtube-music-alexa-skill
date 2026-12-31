@@ -55,7 +55,16 @@ def account_probe(bundle: Mapping[str, object], *, client_builder: Callable[...,
     from .music import ANONYMOUS
 
     client = client_builder(build_auth_headers(cookie, int(bundle.get("account_index", 0))), ANONYMOUS)
-    info = client.get_account_info()
+    try:
+        info = client.get_account_info()
+    except Exception as error:
+        # ytmusicapi raises on a logged-out account menu with no account header.
+        # Unrecognised response formats and upstream outages are inconclusive.
+        if str(error).startswith("Server returned HTTP 401:"):
+            return False
+        if isinstance(error, (KeyError, IndexError)) and "'loggedOut': True" in str(error):
+            return False
+        raise
     return bool(isinstance(info, dict) and info.get("accountName"))
 
 
@@ -75,6 +84,12 @@ class ClientFactory:
         self._clients: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
 
+    def invalidate(self, installation_id: str) -> None:
+        with self._lock:
+            for key in list(self._clients):
+                if key[0] == installation_id:
+                    del self._clients[key]
+
     def __call__(self, context: UserContext):
         if context.installation_id is None or context.personalization_status != "connected" \
                 or self._credentials is None:
@@ -93,6 +108,10 @@ class ClientFactory:
             raise CredentialError("credentials changed")
         client = self._build(build_auth_headers(bundle.cookie, bundle.account_index, context.locale), context)
         with self._lock:
+            # A disconnect may have completed while the client was being built.
+            current = self._credentials.status(context.installation_id)
+            if not current.connected or current.credential_generation != bundle.generation:
+                raise CredentialError("credentials changed")
             self._clients[key] = client
             while len(self._clients) > self._max:
                 self._clients.popitem(last=False)

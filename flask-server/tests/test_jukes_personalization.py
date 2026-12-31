@@ -186,6 +186,8 @@ def test_users_never_share_clients_and_disconnect_invalidates(env):
     cookies = {c.auth["cookie"] for c in env.built if c.auth and c.calls}
     assert cookies == {COOKIE, "SID=q; __Secure-3PAPISID=papisid-other"}
     assert env.client.delete("/v1/me/youtube", headers=auth(a)).status_code == 204
+    assert len(env.factory._clients) == 1
+    assert all(c.auth["cookie"] != COOKIE for c in env.factory._clients.values())
     after = radio(env, a).get_json()
     assert after["personalization_status"] == "anonymous" and after["tracks"][0]["title"] == "anon-seed"
     assert radio(env, b).get_json()["tracks"][0]["title"] == "user-seed"
@@ -195,6 +197,9 @@ def test_users_never_share_clients_and_disconnect_invalidates(env):
     assert env.client.get("/v1/me/youtube", headers=auth(b)).get_json()["credential_generation"] > generation_before
     radio(env, b)
     assert any(c.auth and "papisid-new" in c.auth["cookie"] and c.calls for c in env.built)
+    assert len(env.factory._clients) == 1
+    assert env.client.delete("/v1/me", headers=auth(b)).status_code == 204
+    assert not env.factory._clients
 
 
 def test_expired_session_falls_back_to_anonymous_with_reconnect_status(env):
@@ -317,3 +322,28 @@ def test_public_and_personalised_requests_share_one_audio_job(env):
     assert a.get_json()["personalization_status"] == "anonymous"
     job = c.get(f"/v1/jobs/{a.get_json()['job_id']}").get_json()
     assert "personalization_status" not in job and "papisid" not in json.dumps(job)
+
+
+@pytest.mark.parametrize("result", [{}, RuntimeError("Server returned HTTP 401: Unauthorized"),
+                                    KeyError({"loggedOut": True}), TimeoutError(), {"accountName": "Tester"}])
+def test_optional_live_check_is_redacted_and_non_destructive(env, monkeypatch, result):
+    token = issue(env)
+    before = connect(env, token).get_json()
+
+    def probe(self):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(FakeClient, "get_account_info", probe)
+    check = "/v1/me/youtube?verify=1"
+    response = env.client.get(check, headers=auth(token))
+    if isinstance(result, TimeoutError):
+        assert response.status_code == 503
+    else:
+        assert response.status_code == 200
+        assert response.get_json() == (before if isinstance(result, dict) and result else {"connected": False})
+    assert env.client.get(check, headers=auth(token)).status_code == 429
+    assert env.client.get("/v1/me/youtube", headers=auth(token)).get_json() == before
+    assert env.client.delete("/v1/me", headers=auth(token)).status_code == 204
+    assert env.client.get(check, headers=auth(token)).status_code == 401
