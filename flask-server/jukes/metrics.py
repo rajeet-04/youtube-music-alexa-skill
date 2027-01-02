@@ -14,7 +14,7 @@ EVENTS = frozenset(('job_completed', 'job_failed', 'prepare_success', 'prepare_f
     'warmup_request', 'warmup_duplicate', 'warmup_cached', 'warmup_started',
     'warmup_success', 'warmup_consumed', 'warmup_inflight', 'warmup_failed',
     'admission_rejected', 'latency_dropped', 'job_timing', 'prepare_outcome_unknown',
-    'extraction_source', 'fast_fallback', 'warmup_resolve') + tuple(f'warmup_{k}_{s}' for k in ('src', 'used') for s in WARM_SOURCES))
+    'extraction_source', 'fast_fallback', 'trial_success', 'trial_failure', 'warmup_resolve') + tuple(f'warmup_{k}_{s}' for k in ('src', 'used') for s in WARM_SOURCES))
 # 'fast'/'ytdlp' split successful extractions by source (the warm sidecar vs yt-dlp).
 CATEGORIES = ('all', 'cold', 'cached', 'joined', 'promoted', 'warmed', 'recovered', 'queue', 'extraction',
     'fast', 'ytdlp')

@@ -64,6 +64,21 @@ Tests (about 90 s):
     docker run --rm -v $PWD:/r -w /r/flask-server --entrypoint sh $(docker inspect ytmusic --format "{{.Config.Image}}") \
       -c "pip install -q --target /tmp/pt pytest; PYTHONPATH=/tmp/pt python -m pytest -q -p no:cacheprovider tests"
 
+## Trial: YouTube without tokens
+
+`JUKES_VISIONOS_FIRST=1` in `.env` tries YouTube's `visionos` client once before everything else. It
+uses no PO token and no cookies. If it nearly always works, the bgutil helpers and the warm resolvers
+(about 450 MB) may not be needed. A failed try (15 s limit) falls through to the usual methods and never
+marks a song as dead or starts a cooldown.
+
+While it is on, new songs may start a little later, because the warm resolvers' prepared links go unused.
+Their loudness hint for a song's first play is missing too. Cached songs are unaffected.
+
+Turn it on or off: change the line, then recreate `ytmusic` as under "Updating". Read the result:
+
+    docker exec ytmusic python -c "import os,sqlite3; print(dict(sqlite3.connect('file:'+os.environ['JUKES_DB_PATH']+'?mode=ro',uri=True).execute(\"SELECT name,value FROM jukes_metrics_totals WHERE name LIKE 'trial_%'\")))"
+    docker logs ytmusic 2>&1 | grep visionos   # which songs failed, and why
+
 ## Backups and moving to another host
 
 `scripts/backup.sh` (cron, 03:00) writes `~/jukes-backups/jukes-*.sqlite3` and `env-*`, keeping 7 days.

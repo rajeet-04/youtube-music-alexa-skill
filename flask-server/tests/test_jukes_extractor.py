@@ -674,3 +674,85 @@ def test_public_probe_is_inconclusive_when_yt_dlp_cannot_read_the_video(payload)
     extractor = Extractor(process_factory=lambda args, **kw: FakeProcess(args, payload=payload), media_probe=lambda path: {})
     assert extractor._probe_public_audio(AudioKey("agerestrict", "p"), 5) is True
 
+
+
+# -- visionos-first trial -------------------------------------------------------------------
+def _trial_extractor(monkeypatch, commands, trial_process, **kwargs):
+    monkeypatch.setenv("JUKES_VISIONOS_FIRST", "1")
+    monkeypatch.setenv("YTDLP_PO_TOKEN", "secret-token")
+
+    def spawn(args, **kw):
+        commands.append(args)
+        return trial_process(args) if _client_of(args) == "visionos" else FakeProcess(args)
+
+    extractor = Extractor(process_factory=spawn, media_probe=lambda path: AAC_PROBE,
+                          public_audio_probe=lambda key, timeout: True, **kwargs)
+    extractor.trials = []
+    extractor.on_trial = extractor.trials.append
+    return extractor
+
+
+def _client_of(args):
+    return next(a for a in args if "player_client=" in a).split("player_client=")[1].split(";")[0].split(",")[0]
+
+
+def test_trial_serves_first_without_cookies_or_tokens(sidecar, monkeypatch, cache):
+    base, routes, seen = sidecar
+    commands = []
+    extractor = _trial_extractor(monkeypatch, commands, FakeProcess, fast_resolver_url=base)
+    key = AudioKey("trial-song", "public-m4a-v1")
+    snapshot = CredentialSnapshot("SID=private")
+
+    result = extractor.download(key, cache.reserve(key, requested=True), snapshot)
+
+    assert result.client == "visionos" and seen == [] and extractor.trials == [True]
+    line = " ".join(commands[0])
+    assert len(commands) == 1 and "fetch_pot=never" in line
+    assert "--cookies" not in line and "secret-token" not in line and "bgutil" not in line
+
+
+@pytest.mark.parametrize("stderr", [
+    b"ERROR: unable to download video data: HTTP Error 403: Forbidden",
+    b"ERROR: HTTP Error 429: Too Many Requests",
+    b"ERROR: [youtube] abc: This video is unavailable",
+])
+def test_trial_failure_leaves_the_usual_methods_untouched(sidecar, monkeypatch, cache, caplog, stderr):
+    base, routes, seen = sidecar
+    routes["refused"] = (200, b"fast-audio", None)
+    commands = []
+    extractor = _trial_extractor(monkeypatch, commands, fast_resolver_url=base,
+                                 trial_process=lambda a: FakeProcess(a, payload=b"half", stderr=stderr, returncode=1))
+    key = AudioKey("refused", "public-m4a-v1")
+    reservation = cache.reserve(key, requested=True)
+
+    assert extractor.download(key, reservation, None).client == "fast"
+    assert reservation.path.read_bytes() == b"fast-audio"  # nothing left from the refused attempt
+    assert extractor.trials == [False] and len(commands) == 1
+    assert "visionos trial failed video=refused" in caplog.text
+    assert extractor._cached_failure("refused") is None and extractor.cooldown_remaining() == 0
+
+
+def test_trial_never_restarts_a_song_listeners_already_hear(monkeypatch, cache):
+    class Streams:
+        def wanted(self, key): return False
+        def published(self, key): return True
+
+    commands = []
+    extractor = _trial_extractor(monkeypatch, commands, fast_resolver_url="",
+                                 trial_process=lambda a: FakeProcess(a, payload=b"half", stderr=b"ERROR: x", returncode=1))
+    extractor.streams = Streams()
+    key = AudioKey("heard", "public-m4a-v1")
+    with pytest.raises(ExtractionError):
+        extractor.download(key, cache.reserve(key, requested=True), None)
+    assert len(commands) == 1 and extractor.trials == [False]
+
+
+def test_trial_is_off_by_default(monkeypatch, cache):
+    monkeypatch.delenv("JUKES_VISIONOS_FIRST", raising=False)
+    monkeypatch.delenv("JUKES_FAST_RESOLVER_URL", raising=False)
+    commands = []
+    extractor = Extractor(process_factory=lambda a, **kw: commands.append(a) or FakeProcess(a),
+                          media_probe=lambda path: AAC_PROBE)
+    key = AudioKey("usual", "public-m4a-v1")
+    assert extractor.download(key, cache.reserve(key, requested=True), None).client == "tv_simply"
+    assert len(commands) == 1

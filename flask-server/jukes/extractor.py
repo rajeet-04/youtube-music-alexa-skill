@@ -40,7 +40,11 @@ CLIENT_ORDER = ("tv_simply", "web_embedded", "default", "android_vr", "web", "tv
 # It runs before yt-dlp when JUKES_FAST_RESOLVER_URL is set; any failure falls through.
 FAST_CLIENT = "fast"
 FAST_TIMEOUT_SECONDS = 40.0  # the sidecar itself aborts a stalled stream after 15 s idle
-COOKIELESS_CLIENTS = {"tv_simply", "web_embedded", "android_vr", "ios", FAST_CLIENT}
+# "visionos" needs no PO token and no account. JUKES_VISIONOS_FIRST=1 tries it once before everything
+# else, so real plays show whether the token provider and the warm resolvers could be dropped.
+TRIAL_CLIENT = "visionos"
+TRIAL_TIMEOUT_SECONDS = 15.0  # songs took 2-3 s; a stuck one must not hold up the methods that follow
+COOKIELESS_CLIENTS = {"tv_simply", "web_embedded", "android_vr", "ios", FAST_CLIENT, TRIAL_CLIENT}
 FORMAT_SELECTOR = "140[vcodec=none]/bestaudio[ext=m4a][vcodec=none]/bestaudio[vcodec=none]"
 CHUNK_BYTES = 256 * 1024
 STDERR_LIMIT = 16 * 1024
@@ -286,6 +290,8 @@ class Extractor:
         self._closing = False
         self.on_retry = None
         self.on_fast_fallback = None
+        self.on_trial = None  # called with True or False after each visionos-first attempt
+        self._trial = os.environ.get("JUKES_VISIONOS_FIRST") == "1"
         self.streams = None
         # YouTube's loudness per video (LUFS), seen on fast-path downloads. In memory only: a hint
         # the app uses on a song's first play; the app measures the song itself after that.
@@ -379,11 +385,13 @@ class Extractor:
         if cookie_path and client not in COOKIELESS_CLIENTS:
             command += ["--cookies", cookie_path]
         player_args = [f"youtube:player_client={client}"]
-        if client != "default" and (token := os.environ.get("YTDLP_PO_TOKEN")):
+        if client == TRIAL_CLIENT:  # the token plugin also looks for a provider on localhost by itself
+            player_args = [f"youtube:player_client={client};fetch_pot=never"]
+        if client not in {"default", TRIAL_CLIENT} and (token := os.environ.get("YTDLP_PO_TOKEN")):
             player_args.append(f"youtube:po_token=mweb.gvs+{token}")
         command += ["--extractor-args", ",".join(player_args)]
         base_url = os.environ.get("YTDLP_BGUTIL_BASE_URL", "http://bgutil-provider:4416")
-        if base_url:
+        if base_url and client != TRIAL_CLIENT:
             command += ["--extractor-args", f"youtubepot-bgutilhttp:base_url={base_url}"]
         command += ["-o", "-", "--", f"https://music.youtube.com/watch?v={key.video_id}"]
         return command
@@ -481,6 +489,18 @@ class Extractor:
         clients = ((FAST_CLIENT,) if self._fast_urls else ()) + client_order()
         ytdlp_attempts = 0
         try:
+            if self._trial:
+                try:
+                    result = self._attempt(key, destination, TRIAL_CLIENT, None, TRIAL_TIMEOUT_SECONDS)
+                except ExtractionError as error:
+                    log.warning("visionos trial failed video=%s: %s", key.video_id, error.code)
+                    self._report_trial(False)
+                    if self.streams and self.streams.published(key):
+                        raise  # Never restart a generation after its bytes were published.
+                    # Never terminal and never a cooldown: the usual methods decide those.
+                else:
+                    self._report_trial(True)
+                    return result
             for client in clients:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -545,6 +565,10 @@ class Extractor:
         if last_code == "extraction_failed":
             self._remember(self._flaky, key.video_id, self.flaky_ttl_seconds)
         raise ExtractionError(last_code, cookie_suspect=suspect)
+
+    def _report_trial(self, worked: bool) -> None:
+        if self.on_trial is not None:
+            self.on_trial(worked)
 
     @staticmethod
     def _write_cookie_file(snapshot) -> str:

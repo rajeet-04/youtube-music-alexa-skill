@@ -156,3 +156,17 @@ def test_extraction_source_split_is_reported_separately(tmp_path):
     assert window['latency']['ytdlp']['p50_seconds'] == 3.5
     assert window['latency']['all']['total_count'] == 0  # source timings never mix into preparation latency
     assert window['counters']['fast_fallback'] == 1
+
+
+def test_trial_results_are_counted_from_the_extractor(tmp_path):
+    from types import SimpleNamespace
+    from jukes.jobs import Jobs
+    from jukes.cache import Cache
+    from jukes.config import CacheConfig
+    cache = Cache(CacheConfig(database_path=tmp_path / 'jobs.sqlite3', audio_dir=tmp_path / 'audio'))
+    extractor = SimpleNamespace(on_trial=None)
+    Jobs(cache, extractor, autostart=False)
+    for worked in (True, True, False):
+        extractor.on_trial(worked)
+    counters = cache.metrics.snapshot()['windows']['24h']['counters']
+    assert (counters['trial_success'], counters['trial_failure']) == (2, 1)
