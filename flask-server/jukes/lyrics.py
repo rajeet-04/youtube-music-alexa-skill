@@ -256,12 +256,13 @@ def audio_source(cache, extractor):
 
 
 class Lyrics:
-    def __init__(self, cookies=None, store=None, audio=None, contributions=None, clock=None):
+    def __init__(self, cookies=None, store=None, audio=None, contributions=None, clock=None, stt=None):
         import time
         self.cookies = cookies
         self.store = store                # LyricsStore: response cache
         self.audio = audio                # audio_source(...) for the alignment upgrade
         self.contributions = contributions
+        self.stt = stt                    # Stt: songs to transcribe and their results, or None
         self.clock = clock or time.time
         self._permits = threading.BoundedSemaphore(3)
         self._worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='lyrics-upgrade')
@@ -487,19 +488,43 @@ class Lyrics:
                 'video_id': video_id, 'language': found[1], 'caption_kind': 'automatic_captions',
                 'plain_lyrics': text}
 
-    def _auto(self, video_id, duration):
-        """Last resort, fetched per request: the result is never stored or offered to LRCLIB."""
-        if not video_id or not self._permits.acquire(blocking=False):
+    def _auto(self, video_id, duration, accept_stt=False, title='', artist=''):
+        """Last resort: YouTube's automatic captions, fetched per request and never stored, then our own
+        transcription. Neither is ever offered to LRCLIB. A song with neither is put on the list."""
+        found, answered = self._youtube_auto(video_id, duration)
+        if found or not answered or not self.stt:
+            return found
+        try:
+            if made := self.stt.lyrics(video_id, duration):
+                return made if accept_stt else None
+        except Exception:
+            log.warning('Transcription list unavailable')
             return None
+        self._want(video_id, title, artist, duration)
+        return None
+
+    def _want(self, video_id, title, artist, duration, plain=''):
+        """Puts a song without timed lyrics on the worker's list."""
+        if not (self.stt and video_id):
+            return
+        try:
+            self.stt.want(video_id, {'title': title, 'artist': artist, 'duration_ms': duration, 'lyrics': plain})
+        except Exception:
+            log.warning('Transcription list unavailable')
+
+    def _youtube_auto(self, video_id, duration):
+        """(automatic captions or None, whether YouTube was really asked)."""
+        if not video_id or not self._permits.acquire(blocking=False):
+            return None, False
         try:
             try:
                 rows = self._rows()
             except Exception:
                 rows = []
-            return self._auto_captions(video_id, duration, rows)
+            return self._auto_captions(video_id, duration, rows), True
         except Exception:
             log.warning('Automatic captions unavailable')
-            return None
+            return None, False
         finally:
             self._permits.release()
 
@@ -675,7 +700,7 @@ class Lyrics:
                 plain.append(result)
         return (plain[0] if plain else None), failed
 
-    def lookup(self, title, artist, album='', duration=None, video_id=''):
+    def lookup(self, title, artist, album='', duration=None, video_id='', accept_stt=False):
         from .routes import ApiError
         key = self.cache_key(title, artist, album, duration, video_id)
         if self.store and (hit := self.store.get(key)) is not self.store.MISS and not (
@@ -683,10 +708,12 @@ class Lyrics:
                 and hit.get('caption_rules') != CAPTION_RULES) and not self._distrusted(hit):
             if hit is None:
                 # A cached "nothing" still gets the uncached last resort.
-                auto = self._auto(video_id, duration)
+                auto = self._auto(video_id, duration, accept_stt, title, artist)
                 with self._lock:
                     upgrading = key in self._pending
                 return {**auto, 'upgrading': True} if auto and upgrading else auto
+            if hit.get('sync') == 'none':
+                self._want(video_id, title, artist, duration, hit.get('plain_lyrics') or '')
             return hit
         if not self._permits.acquire(blocking=False):
             raise ApiError(503, 'lyrics_busy', 'lyrics service is busy', True)
@@ -694,9 +721,11 @@ class Lyrics:
             result, failed = self._resolve(title, artist, album, duration, video_id)
         finally:
             self._permits.release()
+        if result and result['sync'] == 'none':
+            self._want(video_id, title, artist, duration, result.get('plain_lyrics') or '')
         if result is None and failed:
             raise ApiError(502, 'lyrics_upstream_error', 'lyrics source unavailable', True)
-        auto = self._auto(video_id, duration) if result is None else None
+        auto = self._auto(video_id, duration, accept_stt, title, artist) if result is None else None
         if video_id and duration and (result is None or result['sync'] == 'none') and self.audio and self.store:
             placeholder = {**result, 'upgrading': True} if result else None
             # Written before the job starts: a fast job must not be overwritten by it.

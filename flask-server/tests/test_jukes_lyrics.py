@@ -535,6 +535,27 @@ def test_machine_captions_are_not_queued_or_published(tmp_path):
     assert Publisher(store, post=post, fetch=lambda *a: None).run_once() == 'skipped'
 
 
+@pytest.mark.parametrize('made', [
+    {'source': 'jukes_stt'},                                # unknown source, flag missing
+    {'source': 'youtube_auto_captions'},
+    {'source': 'youtube_music', 'auto_generated': True},    # known source, flagged
+    {'source': 'youtube_captions', 'caption_kind': 'subtitles', 'auto_generated': True},
+])
+def test_generated_lyrics_are_refused_by_the_queue_and_by_the_publisher(tmp_path, made):
+    from jukes.lyrics_store import LyricsStore, Publisher
+    from jukes.store import Store
+    store = LyricsStore(Store(tmp_path / 'db.sqlite3'))
+    meta = {'title': 'T', 'artist': 'A', 'duration_s': 100}
+    lines = [{'text': f'line {i}', 'start_ms': 1000 * i + 130} for i in range(8)]
+    store.offer('v', {**made, 'lines': lines}, meta)
+    assert store.counts() == {}
+    with store.store.transaction() as c:  # queued some other way: the publisher refuses it itself
+        c.execute("INSERT INTO jukes_lyrics_contrib VALUES ('q', ?, 'pending', 0, NULL, 0, 0)",
+                  (json.dumps({**made, 'meta': meta, 'lines': lines, 'plain_lyrics': 'x'}),))
+    post = lambda *a, **k: pytest.fail('must not publish generated lyrics')
+    assert Publisher(store, post=post, fetch=lambda *a: None).run_once() == 'skipped'
+
+
 def test_our_asr_upload_on_lrclib_is_ignored_until_someone_fixes_it(tmp_path, monkeypatch):
     from jukes.lyrics_store import LyricsStore
     from jukes.store import Store

@@ -68,8 +68,25 @@ Aligned official-subtitle results, hand-made captions and YouTube Music lyrics (
 
 The proof-of-work challenge runs in a child process. An item is marked `failed` after 3 failed attempts.
 
-Automatic captions are never queued, and the publisher refuses any queued item that is not hand-made. When real lyrics are later found for a song whose machine captions we published, its queue item goes back to `pending` (`detail: replaces_asr`), and the publisher replaces our record, which it treats as missing.
+Only `youtube_music`, `youtube_subtitles` and hand-made `youtube_captions` results can be queued. Anything flagged `auto_generated`, and any other source, is refused both when it is offered and again by the publisher, so automatic captions and speech-to-text lyrics never reach LRCLIB. When real lyrics are later found for a song whose machine captions we published, its queue item goes back to `pending` (`detail: replaces_asr`), and the publisher replaces our record, which it treats as missing.
 
 After deploying, list the earlier uploads once (about one LRCLIB request a second):
 
     docker exec ytmusic python -m jukes.lyrics_store distrust-captions
+
+## Lyrics from the audio (transcription worker)
+
+Off unless `JUKES_STT_TOKEN` (32 characters or more) is set. When a lookup with a `video_id` finds only plain lyrics, or nothing (automatic captions included), the song goes on a list (`jukes_stt`) with its title, artist, length and plain text. A worker outside the server (`tools/lyrics-stt` in the app repo) takes songs from it. The server does no transcription and never connects to the worker.
+
+All three routes need `Authorization: Bearer <JUKES_STT_TOKEN>` and answer 404 when the feature is off:
+
+- `POST /v1/stt/claim`: `{"video_id", "lease", "song"}`, or 204 when there is nothing to do. Only songs whose audio is already cached are offered, most recently asked for first. A claim lasts 15 minutes; after three claims without a result the song is marked `failed`. `song` has `title`, `artist`, `duration_ms` and `lyrics` (plain text), and is empty for songs listed before they were kept.
+- `GET /v1/stt/audio/<video_id>?lease=`: the cached audio. Never starts a download and does not count as a play.
+- `POST /v1/stt/result`: `video_id`, `lease` and `error`, or `state`, `language`, `audio_ms` and `lines` (`text`, `start_ms`). `state` is `aligned` (with `gain` and `missing`), `draft` or `none` (both with `trust`). Answers the song's new state. 409 when the claim has run out.
+
+The server checks the limits at the top of `jukes/stt.py` again and keeps anything below them as `rejected`, not served.
+
+- `aligned` is text found on LRCLIB or YouTube Music, or the plain text we had, timed by the worker. It is written to `jukes_lyrics` for a year as `"source": "jukes_aligned"` and every app version gets it.
+- `draft` is machine-made. `/v1/lyrics` serves it as `"source": "jukes_stt"`, `"auto_generated": true`, only when every other source has nothing, only within 3 s of the requested length, and only for requests with `auto=1`. App versions that send it label these lyrics in the lyrics view (not yet in the mini player); older versions get the usual 404.
+
+Neither is ever offered to LRCLIB.

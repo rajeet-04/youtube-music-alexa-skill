@@ -25,8 +25,13 @@ MAX_ATTEMPTS = 3
 
 
 def _handmade(payload):
-    """Captions are publishable only when an uploader typed them."""
-    return payload.get('source') != 'youtube_captions' or payload.get('caption_kind') == 'subtitles'
+    """Only sources known to carry words a person typed are publishable; anything else, including a
+    source added later, is refused. Captions also need to be the uploader's own."""
+    if payload.get('auto_generated'):
+        return False
+    source = payload.get('source')
+    return source in ('youtube_music', 'youtube_subtitles') or (
+        source == 'youtube_captions' and payload.get('caption_kind') == 'subtitles')
 
 
 def _text_hash(text):
@@ -109,7 +114,8 @@ class LyricsStore:
         if not plain.strip() or not _handmade(result):
             return
         payload = json.dumps({'meta': meta, 'lines': lines, 'plain_lyrics': plain, 'source': result['source'],
-                              'caption_kind': result.get('caption_kind'), 'attribution': result.get('attribution'),
+                              'caption_kind': result.get('caption_kind'),
+                              'auto_generated': bool(result.get('auto_generated')), 'attribution': result.get('attribution'),
                               'subtitle_video_id': result.get('subtitle_video_id')}, ensure_ascii=False)
         with self.store.transaction() as connection:
             row = connection.execute('SELECT payload, state FROM jukes_lyrics_contrib WHERE video_id = ?',

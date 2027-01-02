@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import logging.handlers
@@ -70,6 +71,7 @@ class Services:
     limiter: Any = None
     server_cookies: Any = None
     lyrics: Any = None
+    stt: Any = None
     # Optional hook for admin/readiness code; routes themselves use identity/credentials.
     context_provider: Callable[[str], UserContext] | None = None
 
@@ -84,6 +86,7 @@ class Settings:
     poll_per_minute: int = 120
     max_job_wait_seconds: float = 10.0
     issue_per_minute: int = 5
+    stt_token: str = ""
     http_per_minute: int = 600
 
 
@@ -461,10 +464,50 @@ def register_routes(app: Flask, services: Services, settings: Settings) -> None:
             raise ApiError(400, 'invalid_request', 'invalid duration_ms')
         if services.lyrics is None:
             raise ApiError(503, 'lyrics_unavailable', 'lyrics service unavailable', True)
-        result = services.lyrics.lookup(title, artist, album, duration, video_id)
+        result = services.lyrics.lookup(title, artist, album, duration, video_id,
+                                        request.args.get('auto') == '1')
         if result is None:
             raise ApiError(404, 'lyrics_not_found', 'lyrics not found')
         return jsonify(result)
+
+    # -- transcription worker (jukes/stt.py) ---------------------------
+    def stt_worker():
+        """Only the holder of JUKES_STT_TOKEN; the routes don't exist when it is not set."""
+        if services.stt is None or len(settings.stt_token) < 32:
+            raise ApiError(404, "not_found", "not found")
+        throttle("stt", 60)
+        if not hmac.compare_digest((bearer() or "").encode(), settings.stt_token.encode()):
+            raise ApiError(401, "invalid_token", "invalid worker token")
+        return services.stt
+
+    @app.post("/v1/stt/claim")
+    def stt_claim():
+        claimed = stt_worker().claim()
+        if claimed is None:
+            return "", 204
+        return jsonify({"video_id": claimed[0], "lease": claimed[1], "song": claimed[2]})
+
+    @app.get("/v1/stt/audio/<video_id>")
+    def stt_audio(video_id: str):
+        if not stt_worker().holds(video_id, request.args.get("lease")):
+            raise ApiError(409, "lease_lost", "this song is not claimed by you")
+        response = serve(AudioKey(video_id, AUDIO_POLICY), touch=False)
+        if response is None:
+            raise ApiError(404, "not_ready", "audio is not cached")
+        return response
+
+    @app.post("/v1/stt/result")
+    def stt_result():
+        stt, body = stt_worker(), request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get("video_id"), str) or not isinstance(body.get("lease"), str):
+            raise ApiError(400, "invalid_request", "video_id and lease are required")
+        try:
+            state = stt.finish(body["video_id"], body["lease"], body)
+        except ValueError as error:
+            raise ApiError(400, "invalid_request", str(error)) from None
+        if state is None:
+            raise ApiError(409, "lease_lost", "this song is not claimed by you")
+        return jsonify({"state": state})
 
     def start(requested: bool):
         throttle("http", settings.http_per_minute)

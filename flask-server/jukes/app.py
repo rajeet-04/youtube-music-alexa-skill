@@ -110,7 +110,10 @@ def build_services(config: CacheConfig | None = None) -> Services:
     )
     services.server_cookies = server_cookies
     lyrics_store = LyricsStore(cache.store)
-    services.lyrics = Lyrics(server_cookies, store=lyrics_store, audio=audio_source(cache, extractor),
+    if os.environ.get("JUKES_STT_TOKEN"):
+        from .stt import Stt
+        services.stt = Stt(cache.store)
+    services.lyrics = Lyrics(server_cookies, store=lyrics_store, audio=audio_source(cache, extractor), stt=services.stt,
                              contributions=lyrics_store)  # always queued; published only when enabled
     if os.environ.get("JUKES_LYRICS_CONTRIBUTE") == "1":
         Publisher(lyrics_store, interval=_int_env("JUKES_LYRICS_CONTRIBUTE_SECONDS", 600)).start()
@@ -128,6 +131,7 @@ def create_app(config: Settings | None = None, services: Services | None = None,
         legacy_wait_seconds=float(os.environ.get("JUKES_LEGACY_WAIT_SECONDS", 25)),
         max_job_wait_seconds=float(os.environ.get("JUKES_MAX_JOB_WAIT_SECONDS", 10)),
         public_base_url=os.environ.get("PUBLIC_BASE_URL", ""),
+        stt_token=os.environ.get("JUKES_STT_TOKEN", ""),
         trusted_proxies=parse_networks(os.environ.get("JUKES_TRUSTED_PROXY_CIDRS", "").split(",")),
     )
     default_build = services is None
